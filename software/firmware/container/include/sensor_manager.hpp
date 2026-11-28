@@ -14,7 +14,7 @@
 //     stays correct after a mid-flight processor reset.
 //
 // Not its job: deciding the flight state (MissionManager), building or
-// sending telemetry (main.cpp copies readings() into a TelemetryFrame for
+// sending telemetry (main.cpp copies the getters into a TelemetryFrame for
 // container_telemetry), or driving actuators.
 //
 // main.cpp calls begin() in setup(), then update() every loop before
@@ -28,7 +28,6 @@
 #include "config.hpp"
 #include "drivers/bmp581.hpp"
 #include "drivers/ina236.hpp"
-#include "sensor_readings.hpp"
 
 class SensorManager {
 public:
@@ -44,7 +43,19 @@ public:
   //            comes from setSimulatedPressure() instead of the barometer.
   void update(uint32_t now_ms, bool sim_on);
 
-  const SensorReadings& readings() const { return r_; }
+  // Latest values. Units are in the names. main.cpp reads these and passes
+  // what MissionManager needs to updateState() as plain numbers, so
+  // MissionManager doesn't include this Arduino-dependent header.
+  float    get_altitudeM() const        { return altitude_m_; }          // smoothed, above the pad
+  float    get_maxAltitudeM() const     { return max_altitude_m_; }      // highest smoothed altitude
+  float    get_verticalSpeedMps() const { return vertical_speed_mps_; }  // positive when climbing
+  uint32_t get_pressurePa() const       { return pressure_pa_; }         // real or simulated
+  float    get_temperatureC() const     { return temperature_c_; }       // barometer die
+  float    get_batteryV() const         { return battery_v_; }
+  uint16_t get_batteryMa() const        { return battery_ma_; }
+  bool     get_baroHealth() const       { return baro_ok_; }
+  bool     get_powerHealth() const      { return power_ok_; }
+  uint32_t get_sampleTimeMs() const     { return sample_time_ms_; }      // millis() of the last altitude sample
 
   // CAL command: makes the current pressure the zero-altitude reference and
   // saves it to flash. Uses the simulated pressure if sim_on is true.
@@ -86,7 +97,18 @@ private:
 
   Bmp581 baro_;
   Ina236 power_;
-  SensorReadings r_;
+
+  // Latest values, returned by the getters above.
+  float    altitude_m_         = 0.0f;  // Smoothed, metres above the launch pad.
+  float    max_altitude_m_     = 0.0f;  // Highest smoothed altitude seen.
+  float    vertical_speed_mps_ = 0.0f;  // Positive when climbing.
+  uint32_t pressure_pa_        = 0;     // Real or simulated, whichever is in use.
+  float    temperature_c_      = 0.0f;  // Barometer die temperature.
+  float    battery_v_          = 0.0f;
+  uint16_t battery_ma_         = 0;     // Clamped to 0 if current reads negative.
+  bool     baro_ok_            = false; // Barometer answering and reading.
+  bool     power_ok_           = false; // INA236 answering and reading.
+  uint32_t sample_time_ms_     = 0;     // millis() of the last altitude sample.
 
   float ground_pa_         = 101325.0f;  // Standard sea level until calibrated.
   bool  ground_calibrated_ = false;

@@ -2,7 +2,7 @@
 //
 // This file only wires the parts together; each part lives in its own
 // module:
-//   SensorManager     barometer + power monitor -> SensorReadings
+//   SensorManager     barometer + power monitor -> altitude, Pa, C, V, mA
 //   MissionManager    flight state machine, ARM, simulation mode
 //   ReleaseMechanism  PocketQube release and its sensors (MECH_STATE)
 //   FlightStore       what must survive a reset (F1, F2, F8)
@@ -232,7 +232,7 @@ void pollSerial(uint32_t now) {
   }
 }
 
-void sendTelemetryIfDue(uint32_t now, const SensorReadings& r) {
+void sendTelemetryIfDue(uint32_t now) {
   const bool released = g_release.activated();
   const uint32_t since_release = g_release_time_known ? now - g_release_ms : UINT32_MAX;
   const uint32_t period =
@@ -250,11 +250,11 @@ void sendTelemetryIfDue(uint32_t now, const SensorReadings& r) {
   f.packet_count    = rec.packet_count;
   f.command_count   = rec.command_count;
   f.mode            = g_mission.getOpMode();
-  f.altitude_m      = r.altitude_m;
-  f.pressure_pa     = r.pressure_pa;   // Simulated value while in simulation mode.
-  f.temperature_c   = r.temperature_c;
-  f.battery_v       = r.battery_v;
-  f.battery_ma      = r.battery_ma;
+  f.altitude_m      = g_sensors.get_altitudeM();
+  f.pressure_pa     = g_sensors.get_pressurePa();   // Simulated value while in simulation mode.
+  f.temperature_c   = g_sensors.get_temperatureC();
+  f.battery_v       = g_sensors.get_batteryV();
+  f.battery_ma      = g_sensors.get_batteryMa();
   f.mech_state      = g_release.mechState();
   f.state           = g_mission.getFlState();
   f.cmd_echo        = g_cmd_echo;
@@ -296,8 +296,8 @@ void setup() {
                 static_cast<unsigned long>(rec.packet_count),
                 static_cast<unsigned long>(g_store.missionTimeMs(now)));
   Serial.printf("# sensors: baro=%s power=%s ground_cal=%s\n",
-                g_sensors.readings().baro_ok ? "ok" : "FAIL",
-                g_sensors.readings().power_ok ? "ok" : "FAIL",
+                g_sensors.get_baroHealth() ? "ok" : "FAIL",
+                g_sensors.get_powerHealth() ? "ok" : "FAIL",
                 g_sensors.isGroundCalibrated() ? "yes" : "no");
   if (!sensors_ok) Serial.println("# WARNING: a sensor failed to start; continuing");
   if (!g_radio_up) {
@@ -315,17 +315,19 @@ void loop() {
 
   // 2. Sensors.
   g_sensors.update(now, g_mission.simActive());
-  const SensorReadings& r = g_sensors.readings();
+  const float max_alt_m = g_sensors.get_maxAltitudeM();
 
   // 3. Flight state.
   const FlightState before = g_mission.getFlState();
   const bool landed_before = g_mission.isLanded();
-  const FlightState after = g_mission.updateState(r);
+  const FlightState after = g_mission.updateState(
+      g_sensors.get_altitudeM(), max_alt_m, g_sensors.get_verticalSpeedMps(),
+      g_sensors.get_sampleTimeMs());
   if (after != before) {
     if (after == PQ_RELEASE) markReleased(now);  // C3
     Serial.printf("# STATE %s -> %s (alt %.1f m, max %.1f m)\n", flight_state_to_string(before),
-                  flight_state_to_string(after), static_cast<double>(r.altitude_m),
-                  static_cast<double>(r.max_altitude_m));
+                  flight_state_to_string(after), static_cast<double>(g_sensors.get_altitudeM()),
+                  static_cast<double>(max_alt_m));
   }
   if (g_mission.isLanded() && !landed_before) Serial.println("# LANDED: telemetry stopped");
   g_release.update();
@@ -336,7 +338,7 @@ void loop() {
   rec.state = after;
   rec.landed = g_mission.isLanded();
   rec.mech_state = g_release.mechState();
-  if (r.max_altitude_m > rec.max_altitude_m) rec.max_altitude_m = r.max_altitude_m;
+  if (max_alt_m > rec.max_altitude_m) rec.max_altitude_m = max_alt_m;
   if (after != before || rec.landed != landed_before || rec.mech_state != mech_before) {
     g_store.saveNow(now);
   } else {
@@ -344,5 +346,5 @@ void loop() {
   }
 
   // 5. Telemetry.
-  sendTelemetryIfDue(now, r);
+  sendTelemetryIfDue(now);
 }

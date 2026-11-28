@@ -36,11 +36,25 @@ int g_failures = 0;
     }                                                                       \
   } while (0)
 
+// One fake sensor sample: the values main.cpp reads from SensorManager's
+// getters and passes to MissionManager::updateState().
+struct Sample {
+  float    altitude_m         = 0.0f;
+  float    max_altitude_m     = 0.0f;
+  float    vertical_speed_mps = 0.0f;
+  uint32_t sample_time_ms     = 0;
+};
+
+FlightState feedSample(MissionManager& m, const Sample& s) {
+  return m.updateState(s.altitude_m, s.max_altitude_m, s.vertical_speed_mps,
+                       s.sample_time_ms);
+}
+
 // Feeds samples into a MissionManager, tracking max altitude and vertical
 // speed the way SensorManager does (speed = d(alt)/dt, no smoothing here).
 struct FlightSim {
   MissionManager mission;
-  SensorReadings r;
+  Sample r;
   uint32_t t_ms = 1000;
   bool have_prev = false;
 
@@ -55,7 +69,7 @@ struct FlightSim {
     if (alt_m > r.max_altitude_m) r.max_altitude_m = alt_m;
     r.sample_time_ms = t_ms;
     const FlightState before = mission.getFlState();
-    const FlightState after = mission.updateState(r);
+    const FlightState after = feedSample(mission, r);
     if (before != PQ_RELEASE && after == PQ_RELEASE) release_alt = alt_m;
     return after;
   }
@@ -132,11 +146,11 @@ void mission_single_spike_does_not_launch() {
 void mission_same_sample_counted_once() {
   MissionManager m;
   m.arm();
-  SensorReadings r;
+  Sample r;
   r.altitude_m = 100.0f;
   r.vertical_speed_mps = 50.0f;
   r.sample_time_ms = 5000;
-  for (int i = 0; i < 10; ++i) m.updateState(r);  // same timestamp each time
+  for (int i = 0; i < 10; ++i) feedSample(m, r);  // same timestamp each time
   EXPECT(m.getFlState() == LAUNCH_PAD);
 }
 
@@ -144,19 +158,19 @@ void mission_release_after_restore() {
   // Reset during descent: restored to APOGEE with the saved 700 m peak.
   MissionManager m;
   m.restore(APOGEE, false);
-  SensorReadings r;
+  Sample r;
   r.max_altitude_m = 700.0f;
   uint32_t t = 0;
   for (float alt : {650.0f, 640.0f, 635.0f}) {
     r.altitude_m = alt;
     r.sample_time_ms = (t += 100);
-    m.updateState(r);
+    feedSample(m, r);
   }
   EXPECT(m.getFlState() == APOGEE);  // still above 630 m
   for (float alt : {629.0f, 628.0f, 627.0f}) {
     r.altitude_m = alt;
     r.sample_time_ms = (t += 100);
-    m.updateState(r);
+    feedSample(m, r);
   }
   EXPECT(m.getFlState() == PQ_RELEASE);
 }
@@ -164,13 +178,13 @@ void mission_release_after_restore() {
 void mission_landing_needs_continuous_stillness() {
   MissionManager m;
   m.restore(PQ_RELEASE, false);
-  SensorReadings r;
+  Sample r;
   uint32_t t = 0;
   auto feed = [&](float v, int n) {
     for (int i = 0; i < n; ++i) {
       r.vertical_speed_mps = v;
       r.sample_time_ms = (t += 100);
-      m.updateState(r);
+      feedSample(m, r);
     }
   };
   feed(0.0f, 40);   // 4 s still

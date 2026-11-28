@@ -7,8 +7,6 @@
 
 #include <stdint.h>
 
-#include "sensor_readings.hpp"
-
 enum SimModeStatus : uint8_t {
     SIM_OFF = 0,  // Flight mode, real barometer.
     SIM_EN  = 1,  // SIM ENABLE received; waiting for SIM ACTIVATE.
@@ -129,5 +127,13 @@ public:
     //
     // States only move forward, and each transition must hold for
     // kStateConfirmSamples new samples in a row.
-    FlightState updateState(const SensorReadings& readings);
+    //
+    // Arguments come from SensorManager's getters (main.cpp passes them):
+    //   altitude_m         : smoothed altitude above the pad
+    //   max_altitude_m     : highest smoothed altitude so far
+    //   vertical_speed_mps : positive when climbing
+    //   sample_time_ms     : time of that altitude sample; a repeated value
+    //                        means "no new sample" and is ignored
+    FlightState updateState(float altitude_m, float max_altitude_m,
+                            float vertical_speed_mps, uint32_t sample_time_ms);
 };

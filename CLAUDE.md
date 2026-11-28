@@ -93,7 +93,7 @@ persist → telemetry. The modules (headers in `container/include/`):
 
 | Module | Role | Host-testable |
 |---|---|---|
-| `sensor_manager` | BMP581 + INA236 → `SensorReadings` (`sensor_readings.hpp`): smoothed altitude, max, vertical speed, Pa, °C, V, mA. SIMP substitution. Saves the CAL reference (NVS `sensors`). | no |
+| `sensor_manager` | BMP581 + INA236 → getters (`get_altitudeM()` …): smoothed altitude, max, vertical speed, Pa, °C, V, mA. SIMP substitution. Saves the CAL reference (NVS `sensors`). | no |
 | `mission_manager` | `IDLE →(ARM) LAUNCH_PAD → ASCENT → APOGEE → PQ_RELEASE`, release at 90 % of peak (C3), landing flag, SIM ENABLE/ACTIVATE (F6). | yes |
 | `container_telemetry` | CSV line formatting, and the rate schedule: 4 Hz, 1 Hz from 5 s after release, off after landing. | yes |
 | `command_parser` | Parses `CMD,…` lines and builds CMD_ECHO. | yes |

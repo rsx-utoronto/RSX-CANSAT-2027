@@ -49,12 +49,13 @@ void MissionManager::restore(FlightState state, bool was_landed) {
 
 
 
-FlightState MissionManager::updateState(const SensorReadings& readings) {
+FlightState MissionManager::updateState(float altitude_m, float max_altitude_m,
+                                         float vertical_speed_mps, uint32_t sample_time_ms) {
     // Only count each altitude sample once. The main loop can run many times
     // between barometer samples (or SIMP packets in simulation mode).
-    if (have_sample && readings.sample_time_ms == last_sample_ms) return fl_state;
+    if (have_sample && sample_time_ms == last_sample_ms) return fl_state;
     have_sample = true;
-    last_sample_ms = readings.sample_time_ms;
+    last_sample_ms = sample_time_ms;
 
     // Work out whether the condition for leaving the current state holds,
     // and which state it leads to.
@@ -63,8 +64,8 @@ FlightState MissionManager::updateState(const SensorReadings& readings) {
 
     switch (fl_state) {
         case LAUNCH_PAD:
-            condition = readings.altitude_m > kLaunchAltitudeM &&
-                        readings.vertical_speed_mps > kLaunchSpeedMps;
+            condition = altitude_m > kLaunchAltitudeM &&
+                        vertical_speed_mps > kLaunchSpeedMps;
             next = ASCENT;
             break;
 
@@ -72,24 +73,24 @@ FlightState MissionManager::updateState(const SensorReadings& readings) {
             // Apogee is detected once altitude has clearly dropped below the
             // peak, not when the speed first reaches zero, which noise can
             // briefly cause during the climb.
-            condition = readings.max_altitude_m - readings.altitude_m > kApogeeDropM;
+            condition = max_altitude_m - altitude_m > kApogeeDropM;
             next = APOGEE;
             break;
 
         case APOGEE:
             // C3: release at 90 % of peak altitude on the way down.
-            condition = readings.altitude_m <= kReleaseFraction * readings.max_altitude_m;
+            condition = altitude_m <= kReleaseFraction * max_altitude_m;
             next = PQ_RELEASE;
             break;
 
         case PQ_RELEASE:
             // Landing: vertical speed near zero for kLandedConfirmMs.
             if (!landed) {
-                if (fabsf(readings.vertical_speed_mps) < kLandedSpeedMps) {
+                if (fabsf(vertical_speed_mps) < kLandedSpeedMps) {
                     if (!still_tracking) {
                         still_tracking = true;
-                        still_since_ms = readings.sample_time_ms;
-                    } else if (readings.sample_time_ms - still_since_ms >= kLandedConfirmMs) {
+                        still_since_ms = sample_time_ms;
+                    } else if (sample_time_ms - still_since_ms >= kLandedConfirmMs) {
                         landed = true;
                     }
                 } else {

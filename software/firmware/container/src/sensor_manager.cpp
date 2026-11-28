@@ -49,8 +49,8 @@ bool SensorManager::begin() {
     }
   }
 
-  r_.baro_ok = baro_up;
-  r_.power_ok = power_up;
+  baro_ok_ = baro_up;
+  power_ok_ = power_up;
   return baro_up && power_up;
 }
 
@@ -61,19 +61,19 @@ void SensorManager::update(uint32_t now_ms, bool sim_on) {
 
   // --- Power monitor -------------------------------------------------------
   if (power_.update()) {
-    r_.battery_v = power_.get_busVoltageV();
+    battery_v_ = power_.get_busVoltageV();
     const float ma = power_.get_currentA() * 1000.0f;
     // The packet field is unsigned. Negative current only happens through
     // noise near 0 or a wiring fault, so report it as 0.
-    r_.battery_ma = ma <= 0.0f ? 0 : (ma >= 65535.0f ? 65535 : static_cast<uint16_t>(ma));
+    battery_ma_ = ma <= 0.0f ? 0 : (ma >= 65535.0f ? 65535 : static_cast<uint16_t>(ma));
   }
-  r_.power_ok = power_.get_health();
+  power_ok_ = power_.get_health();
 
   // --- Barometer -----------------------------------------------------------
   // Temperature always comes from the real sensor, even in simulation.
   const bool baro_read = baro_.update();
-  r_.baro_ok = baro_.get_health();
-  if (baro_read) r_.temperature_c = baro_.get_temperatureC();
+  baro_ok_ = baro_.get_health();
+  if (baro_read) temperature_c_ = baro_.get_temperatureC();
 
   // --- Altitude source -----------------------------------------------------
   if (sim_on) {
@@ -81,7 +81,7 @@ void SensorManager::update(uint32_t now_ms, bool sim_on) {
     // altitude holds instead of reusing a stale value as new samples.
     if (!sim_fresh_) return;
     sim_fresh_ = false;
-    r_.pressure_pa = sim_pa_;
+    pressure_pa_ = sim_pa_;
     pushAltitude(pressureToAltitude(static_cast<float>(sim_pa_)), now_ms);
     return;
   }
@@ -89,7 +89,7 @@ void SensorManager::update(uint32_t now_ms, bool sim_on) {
   if (!baro_read) return;
   const float pa = baro_.get_pressurePa();
   if (!isValidPressure(pa)) return;
-  r_.pressure_pa = static_cast<uint32_t>(lroundf(pa));
+  pressure_pa_ = static_cast<uint32_t>(lroundf(pa));
   pushAltitude(pressureToAltitude(pa), now_ms);
 }
 
@@ -125,13 +125,13 @@ void SensorManager::resetAltitudeFilter() {
   alt_idx_ = 0;
   alt_count_ = 0;
   have_prev_alt_ = false;
-  r_.altitude_m = 0.0f;
-  r_.max_altitude_m = 0.0f;
-  r_.vertical_speed_mps = 0.0f;
+  altitude_m_ = 0.0f;
+  max_altitude_m_ = 0.0f;
+  vertical_speed_mps_ = 0.0f;
 }
 
 void SensorManager::restoreMaxAltitude(float max_altitude_m) {
-  if (max_altitude_m > r_.max_altitude_m) r_.max_altitude_m = max_altitude_m;
+  if (max_altitude_m > max_altitude_m_) max_altitude_m_ = max_altitude_m;
 }
 
 float SensorManager::pressureToAltitude(float pa) const {
@@ -154,9 +154,9 @@ void SensorManager::pushAltitude(float raw_alt_m, uint32_t now_ms) {
   alt_idx_ = static_cast<uint8_t>((alt_idx_ + 1) % kAltitudeWindow);
 
   const float alt = alt_sum_ / alt_count_;
-  r_.altitude_m = alt;
-  r_.sample_time_ms = now_ms;
-  if (alt > r_.max_altitude_m) r_.max_altitude_m = alt;
+  altitude_m_ = alt;
+  sample_time_ms_ = now_ms;
+  if (alt > max_altitude_m_) max_altitude_m_ = alt;
 
   // Vertical speed: change in filtered altitude over time, then smoothed
   // with an exponential moving average, because differentiating amplifies
@@ -165,7 +165,7 @@ void SensorManager::pushAltitude(float raw_alt_m, uint32_t now_ms) {
     const uint32_t dt_ms = now_ms - prev_alt_ms_;
     if (dt_ms > 0) {
       const float v = (alt - prev_alt_m_) * 1000.0f / static_cast<float>(dt_ms);
-      r_.vertical_speed_mps += kVerticalSpeedAlpha * (v - r_.vertical_speed_mps);
+      vertical_speed_mps_ += kVerticalSpeedAlpha * (v - vertical_speed_mps_);
     }
   }
   prev_alt_m_ = alt;
