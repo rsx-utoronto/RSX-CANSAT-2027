@@ -213,7 +213,7 @@ void pollRadio(uint32_t now) {
     g_rx_pending = false;
   }
   portEXIT_CRITICAL(&g_rx_mux);
-  if (len > 0) handleCommand(reinterpret_cast<const char*>(local), len, now);
+  if (len > 0) handleCommand(reinterpret_cast<const char*>(lg), len, now);
 }
 
 void pollSerial(uint32_t now) {

@@ -33,10 +33,12 @@ synthetic flight is used: climb to 700 m, descend at 10 m/s, sit on the ground.
 import argparse
 import csv
 import math
-import re
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pressure_profile import load_pressure_profile  # noqa: E402
 
 GROUND_PA = 101325.0
 TELEMETRY_COLUMNS = ["ID", "MISSION_TIME", "PACKET_COUNT", "COMMAND_COUNT", "MODE",
@@ -60,14 +62,9 @@ def synthetic_profile():
 
 
 def load_profile(path):
-    pressures = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        numbers = re.findall(r"\d+(?:\.\d+)?", line)
-        if numbers:
-            pressures.append(round(float(numbers[-1])))
-    if not pressures:
-        raise SystemExit(f"No pressures found in {path}")
-    return pressures
+    # Shared with replay_mission.py: skips '#' comments, blank lines and
+    # headers, so a commented header can't be read as pressures.
+    return load_pressure_profile(path)
 
 
 def cmd(team, op, value=None):
