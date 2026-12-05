@@ -661,7 +661,7 @@
         "uuid": "efda66cb-bd66-4200-af18-212addb35bee"
       }
     ],
-    "used_designators": "R1-2,IC1,#PWR1-2,C1-4",
+    "used_designators": "#FLG1,R1-2,IC1,#PWR1-3,C1-4",
     "variants": []
   },
   "sheets": [
