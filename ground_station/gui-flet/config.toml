@@ -1,0 +1,37 @@
+# Paths are relative to this file. Override with --tiles / --output / --profile.
+theme = "night"  # day, night, high_contrast, black_high_contrast
+team = "1011"
+baud = 57600
+output = "output"
+tiles = "tiles"
+# profile = "my_pressure_profile.txt"   # A built-in synthetic curve is used if unset.
+# Match the operator's receiver before bench testing. See README.
+mechanism_ids = "numeric"  # or "labels" for the old dropdown's literal text
+history_samples = 500
+view_seconds = 50
+stale_seconds = 3.0
+
+[windows.live_data]
+resolution = [1600, 900]
+display_mode = "fullscreen"
+# monitor = 0
+
+[windows.command_panel]
+resolution = [1920, 540]
+display_mode = "fullscreen"
+# monitor = 1
+
+[map]
+center = [38.3760167, -79.6078722]
+zoom = 15
+
+[map.tile_checker]
+enabled = true
+
+# Optional X-column ranges by zoom. End indices are exclusive.
+# [map.tile_checker.ranges]
+# 15 = [9135, 9140]
+
+# Override selected design colors with CSS hex values.
+# [themes.night]
+# accent = "#66E4CD"

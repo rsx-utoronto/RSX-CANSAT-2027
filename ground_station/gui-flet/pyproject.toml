@@ -1,0 +1,36 @@
+[project]
+name = "rsx-flightdesk"
+version = "0.1.0"
+description = "Two-screen RSX 2026 ground station and local browser replay"
+requires-python = ">=3.11"
+dependencies = ["flet==1.1.4"]
+
+[project.optional-dependencies]
+native = [
+    "flet-desktop==1.1.4",
+    "pygame-ce==2.5.8",
+    "pyserial==3.5",
+    "screeninfo==0.8.1",
+]
+web = ["flet-cli==1.1.4", "flet-web==1.1.4"]
+test = ["pytest>=8", "playwright>=1.50", "ruff>=0.15"]
+pack = ["packaging>=24", "pyinstaller==6.22.3; sys_platform == 'win32'"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tools"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 108
+
+[tool.flet]
+org = "ca.rsx"
+product = "RSX Flightdesk"
+[tool.flet.app]
+# Native multi-window and static replay have distinct entry points.
+# See README before building. Never export the operator entry point to web.
+path = "src"
+module = "replay"
+[tool.flet.web]
+cdn = false

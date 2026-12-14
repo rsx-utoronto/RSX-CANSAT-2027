@@ -1,0 +1,6 @@
+# Native development and field installations (Python 3.11+).
+flet==1.1.4
+flet-desktop==1.1.4
+pygame-ce==2.5.8
+pyserial==3.5
+screeninfo==0.8.1
