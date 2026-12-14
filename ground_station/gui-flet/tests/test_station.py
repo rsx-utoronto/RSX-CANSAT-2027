@@ -157,7 +157,8 @@ def test_bad_lines_and_duplicate_logs(base):
     assert s.status.phase == "ASCENT"
     for n in range(510):
         base.note(str(n))
-    assert len(base.events) == 500 and base.events[0].text == "10"
+    assert [entry.text for entry in base.snapshot().messages[-510:]] == [str(n) for n in range(510)]
+    assert base.events[0].text.startswith("Station ready")
 
 
 def test_log_file_transfer_excludes_commands_and_telemetry(base):

@@ -84,7 +84,11 @@ def build(output):
     for file in ["config.toml", "README.md"]:
         if (ROOT / file).is_file():
             shutil.copy2(ROOT / file, folder / file)
-    for name, args in [("Demo", "--demo --windowed"), ("Replay", "--replay --windowed")]:
+    for name, args in [
+        ("Demo", "--demo --windowed"),
+        ("Replay", "--replay --windowed"),
+        ("Maps", "--prepare-maps"),
+    ]:
         (folder / f"{name}.cmd").write_text(f'@echo off\n"%~dp0Flightdesk.exe" {args}\n', encoding="ascii")
     print(folder / "Flightdesk.exe")
 

@@ -228,7 +228,9 @@ def test_player_seek_restart_and_atomic_import():
 
 def test_duplicate_timestamps_and_health():
     p = Player(read_flight(frame(3) + "\n" + frame(3) + "\n" + frame(5)))
-    assert p.snapshot().flight.count == 2
+    assert p.snapshot().flight.count == 1
+    p.step(1)
+    assert p.snapshot().flight.count == 2 and p.position == 3.25
     assert p.snapshot().signal(1, 2) == ("Read only", False)
     assert Screen().signal(1, 2)[1]
     assert Screen(connection="SIM").signal(1, 2) == ("Waiting", False)

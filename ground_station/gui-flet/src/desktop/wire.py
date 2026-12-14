@@ -32,6 +32,7 @@ class Request:
     generation: int
     action: str
     args: tuple = ()
+    selected: bool = True
 
 
 def choice(value, allowed):

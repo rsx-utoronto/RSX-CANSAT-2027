@@ -70,6 +70,7 @@ class MapPane:
             on_scale_start=self.scale_start,
             on_scale_update=self.drag,
             on_scroll=self.scroll,
+            on_tap_up=self.tap,
             on_double_tap=call(self.recenter),
             drag_interval=24,
         )
@@ -81,13 +82,41 @@ class MapPane:
         )
         self.control = box(p, ft.Column([title, self.surface], spacing=0), width, height)
 
+    def markers(self, x, y):
+        result = []
+        if self.owner.data.trail:
+            start = self.owner.data.trail[0]
+            if math.dist((x, y), self.view.local(start, self.w, self.h)) <= 23:
+                result.append(f"Start · {start[0]:.7f}, {start[1]:.7f}")
+        if target := self.owner.state.target:
+            distance = math.dist((x, y), self.view.local(target[:2], self.w, self.h))
+            radius = target[2] / resolution(self.view.center[0], self.view.zoom)
+            if distance <= max(radius, 23) or abs(distance - radius) < 12:
+                result.append(f"Target · {target[0]:.7f}, {target[1]:.7f}\nRadius · {target[2]:g} m")
+        return result
+
+    async def tap(self, e):
+        if not e.local_position:
+            return
+        if markers := self.markers(e.local_position.x, e.local_position.y):
+            page, p = self.owner.page, self.owner.p
+            page.show_dialog(
+                ft.AlertDialog(
+                    title=label("GPS markers", 20, p.text, BOLD),
+                    bgcolor=p.card,
+                    content=ft.Text("\n\n".join(markers), size=17, color=p.text, selectable=True),
+                    actions=[button(p, "Close", call(page.pop_dialog))],
+                )
+            )
+
     def recenter(self):
         self.view.tracking = True
+        self.view.resume_after = None
         self.render()
 
     def fit_target(self):
         if self.owner.state.target:
-            self.view.fit_circle(self.owner.state.target, self.w, self.h)
+            self.view.fit_circle(self.owner.state.target, self.w, self.h, until=self.owner.data.fixes)
             self.render()
 
     def zoom(self, amount):
@@ -148,8 +177,7 @@ class MapPane:
         self.fit.visible = bool(self.owner.state.target)
         focus = self.owner.nav.selection
         last_fix = gps[-1] if gps else None
-        if self.view.tracking:
-            self.view.center = (focus and focus.gps) or last_fix or self.owner.origin
+        self.view.follow(self.owner.data.fixes, (focus and focus.gps) or last_fix or self.owner.origin)
         pen = Pen()
         full = self._images(pen)
         self.credit.visible = bool(self.images and self.credit.content.value)

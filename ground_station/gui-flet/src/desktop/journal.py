@@ -25,7 +25,10 @@ class Journal:
 
     @property
     def recording(self):
-        return any(name.endswith(".csv") and not stream.closed for name, stream in self.files.items())
+        return any(
+            name in {"telemetry_data.csv", "container_telemetry.csv"} and not stream.closed
+            for name, stream in self.files.items()
+        )
 
     def _file(self, name, header=None):
         if name not in self.files:
@@ -41,10 +44,25 @@ class Journal:
                 csv.writer(stream).writerow(header)
         return self.files[name]
 
+    def activity(self, kind, text, error=False):
+        stream = self._file("station.csv", ("UTC", "KIND", "ERROR", "TEXT"))
+        csv.writer(stream).writerow((datetime.now(UTC).isoformat(), kind, int(error), text))
+        stream.flush()
+
+    def problem(self, kind, reason, original):
+        stream = self._file("rejected_input.csv", ("UTC", "KIND", "REASON", "RAW"))
+        if isinstance(original, bytes):
+            original = repr(original)
+        csv.writer(stream).writerow((datetime.now(UTC).isoformat(), kind, reason, original))
+        stream.flush()
+
     def packet(self, packet, received, original):
         if packet.container:
             f = self._file("container_telemetry.csv", CONTAINER)
-            f.write(original + "\n")
+            if packet.repaired:
+                csv.writer(f).writerow(packet.csv_row(received))
+            else:
+                f.write(original + "\n")
         else:
             f = self._file("telemetry_data.csv", RECEIVER)
             csv.writer(f).writerow(packet.csv_row(received))
@@ -74,14 +92,16 @@ class Journal:
             file.close()
             self.files.pop(Path(file.name).name, None)
 
-    def close(self):
+    def close(self, *, keep_activity=False):
         self.download = None
         failures = []
-        for f in self.files.values():
+        for name, f in tuple(self.files.items()):
+            if keep_activity and name == "station.csv":
+                continue
+            self.files.pop(name)
             try:
                 f.close()
             except OSError as exc:
                 failures.append(str(exc))
-        self.files.clear()
         if failures:
             raise OSError("; ".join(failures))

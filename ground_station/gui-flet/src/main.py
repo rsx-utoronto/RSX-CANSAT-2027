@@ -11,7 +11,7 @@ from desktop.launch import launch, native_environment
 from desktop.settings import ROOT, THEMES, layout, monitors, read_options
 from flight.demo import example_flight
 from flight.model import Player
-from flight.telemetry import read_flight
+from flight.telemetry import ImportReport, read_flight
 
 
 def arguments(argv=None):
@@ -29,6 +29,9 @@ def arguments(argv=None):
         const="",
         metavar="CSV",
         help="read-only flight review; omit CSV to open the example",
+    )
+    sources.add_argument(
+        "--prepare-maps", action="store_true", help="open the standalone offline map selector"
     )
     sources.add_argument(
         "--smoke", action="store_true", help="run a short simulator/recording check, then close all views"
@@ -74,8 +77,9 @@ def configure(args):
     if args.replay is not None:
         if args.replay:
             path = Path(args.replay)
-            packets = read_flight(path.read_text(encoding="utf-8-sig"))
-            player = Player(packets, cfg.capacity, path.name)
+            report = ImportReport()
+            packets = read_flight(path.read_text(encoding="utf-8-sig"), report=report)
+            player = Player(packets, cfg.capacity, path.name, report)
         else:
             player = Player(example_flight(), cfg.capacity)
             player.seek(38)
@@ -117,6 +121,11 @@ def main(argv=None):
             return
         native_environment()
         cfg, roles, player = configure(args)
+        if args.prepare_maps:
+            from desktop.tile_planner import MapOptions, run
+
+            run(MapOptions(cfg.tiles, center=cfg.center))
+            return
         placement = layout(roles, cfg.windows, monitors(), args.windowed)
         asyncio.run(
             launch(

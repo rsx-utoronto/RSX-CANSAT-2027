@@ -73,8 +73,16 @@ def exercise(browser, home, opts):
 
     def tap(name):
         el = button(name)
-        el.wait_for()
-        rect = el.bounding_box()
+        # A new recording replaces the full Flutter semantics tree. Wait for
+        # a laid-out control rather than a transient, detached predecessor.
+        for _ in range(12):
+            el.wait_for()
+            rect = el.bounding_box()
+            if rect and rect["width"] > 0 and rect["height"] > 0:
+                break
+            page.wait_for_timeout(75)
+        else:
+            raise AssertionError(f"Control not laid out: {name}")
         page.mouse.click(rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 2)
         page.wait_for_timeout(260)
 
@@ -110,7 +118,10 @@ def exercise(browser, home, opts):
         tap("Restart replay")
         expect(body).to_contain_text("00:00:00")
         # Flutter exposes only the thumb (not its track) as the slider.
-        for end, phase in ((1415, "LANDED"), (1145, "APOGEE")):
+        start = page.get_by_role("slider").bounding_box()
+        left = start["x"] + start["width"] / 2
+        right = page.viewport_size["width"] - 169
+        for end, phase in ((right, "LANDED"), ((left + right) / 2, "APOGEE")):
             slider = page.get_by_role("slider").bounding_box()
             y = slider["y"] + slider["height"] / 2
             page.mouse.move(slider["x"] + slider["width"] / 2, y)
@@ -120,6 +131,10 @@ def exercise(browser, home, opts):
             page.wait_for_timeout(270)
             expect(body).to_contain_text(phase)
         tap("Demo")
+        tap("Next packet")
+        expect(body).to_contain_text("00:00:39")
+        tap("Previous packet")
+        expect(body).to_contain_text("00:00:38")
         tap("Altitude m")
         button("All plots").wait_for()
         page.mouse.click(565, 345)
@@ -128,6 +143,24 @@ def exercise(browser, home, opts):
         tap("Earlier")
         tap("Follow")
         photo("altitude")
+        tap("Axes")
+        photo("axes")
+        tap("View all")
+        for name, marker in (
+            ("Visible CSV", b"MISSION_TIME"),
+            ("SVG", b"<svg"),
+            ("PNG", b"\x89PNG"),
+            ("Matplotlib .py", b"# Flightdesk"),
+        ):
+            tap("Export")
+            with page.expect_download(timeout=15000) as pending:
+                tap(name)
+            download = pending.value
+            payload = download.path().read_bytes()
+            assert payload.startswith(marker) and len(payload) > 150, (name, len(payload))
+            if opts.screenshots:
+                download.save_as(opts.screenshots / ("export-" + download.suggested_filename))
+        print("PASS: chart axes and real CSV, SVG, PNG and Matplotlib downloads", flush=True)
         tap("All plots")
         tap("Open payload orientation")
         tap("Source: auto")
@@ -155,6 +188,19 @@ def exercise(browser, home, opts):
         expect(body).to_contain_text("Unable to open file")
         tap("OK")
         expect(body).to_contain_text("field.csv")
+        noisy = [frame(n).split(",") for n in range(4)]
+        for row in noisy:
+            row[1] = "00:00:00"
+        noisy[0][6] = "ERR"
+        pick("Open CSV", "noisy.csv", ("\n".join(",".join(r) for r in noisy) + "\nbad row\n").encode())
+        expect(body).to_contain_text("Recording opened with warnings")
+        tap("OK")
+        expect(body).to_contain_text("1 / 1 packets")
+        tap("Next packet")
+        expect(body).to_contain_text("2 / 2 packets")
+        tap("Previous packet")
+        expect(body).to_contain_text("1 / 1 packets")
+        print("PASS: noisy CSV, partial fields and individual same-second packet steps", flush=True)
         tap("Demo")
         expect(body).to_contain_text("00:00:38")
         pick("Tiles ZIP", "map.zip", tile_pack())
@@ -187,7 +233,7 @@ def exercise(browser, home, opts):
         )
     except Exception:
         photo("web-failure")
-        print(body.aria_snapshot()[:2000], errors[:6], flush=True)
+        print(ascii(body.aria_snapshot()[:2000]), errors[:6], flush=True)
         raise
     finally:
         page.close()

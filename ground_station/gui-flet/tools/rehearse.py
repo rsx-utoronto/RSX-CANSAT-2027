@@ -56,7 +56,6 @@ def rehearse(output, rows=7200, hz=4):
         for index in range(rows):
             now = index / hz
             raw = frame(now).split(",")
-            raw[1] = str(now)
             raw[2] = str(index + 1)
             wire = (",".join(raw) + "\r\n").encode("ascii")
             cut = (index * 17) % len(wire)
@@ -80,14 +79,16 @@ def rehearse(output, rows=7200, hz=4):
     packets = read_flight(path.read_text(encoding="utf-8"))
     assert len(packets) == rows
     player = Player(packets)
-    player.seek(packets[-1].seconds)
+    assert len(set(player.stamps)) == rows
+    assert player.snapshot().flight.count == 1
+    player.seek(player.finish)
     after = player.snapshot()
     assert after.flight.changes == state.flight.changes
     assert [p.values for p in after.flight.packets] == [p.values for p in state.flight.packets]
     assert after.flight.trail == state.flight.trail
     assert after.flight.pose == state.flight.pose
     print(
-        f"PASS: virtual {hz} Hz, sent={rows}, valid={state.flight.count}, recorded={len(packets)}, "
+        f"PASS: virtual {hz} Hz whole-second timestamps, sent={rows}, valid={state.flight.count}, recorded={len(packets)}, "
         f"replayed={after.flight.count}, rejected={state.rejected}, retained={len(after.flight.packets)}"
     )
     print(

@@ -6,7 +6,17 @@ from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from .telemetry import GYRO, QUAT, VELOCITY, XYZ, Packet, read_flight
+from .telemetry import (
+    GYRO,
+    QUAT,
+    VELOCITY,
+    XYZ,
+    ImportReport,
+    Packet,
+    next_stamp,
+    read_flight,
+    starts_new_flight,
+)
 
 PHASES = ("IDLE", "LAUNCH_PAD", "ASCENT", "APOGEE", "DESCENT", "PROBE_RELEASE", "PAYLOAD_RELEASE", "LANDED")
 CONTAINER_PHASES = ("LAUNCH_PAD", "ASCENT", "APOGEE", "PQ_RELEASE")
@@ -26,15 +36,33 @@ def attitude(q) -> Triple | None:
 
 
 def gps_delta(a: Packet, b: Packet) -> Triple | None:
-    if not a.gps or not b.gps or b.seconds - a.seconds < 1e-6:
+    if not a.gps or not b.gps or b.timeline - a.timeline < 1e-6:
         return None
     lat, lon = a.gps
     lat2, lon2 = b.gps
-    scale = math.pi * 6371000 / (180 * (b.seconds - a.seconds))
+    scale = math.pi * 6371000 / (180 * (b.timeline - a.timeline))
     east = ((lon2 - lon + 180) % 360 - 180) * math.cos(math.radians((lat + lat2) / 2)) * scale
     z1, z2 = a.values["GPS_ALTITUDE"], b.values["GPS_ALTITUDE"]
-    up = (z2 - z1) / (b.seconds - a.seconds) if None not in (z1, z2) else 0
+    up = (z2 - z1) / (b.timeline - a.timeline) if None not in (z1, z2) else 0
     return east, (lat2 - lat) * scale, up
+
+
+@dataclass(frozen=True, slots=True)
+class Indicator:
+    vector: Triple | None = None
+    updated: float | None = None
+
+    def sample(self, vector, now):
+        if vector is None:
+            return self
+        if self.vector is not None and self.updated is not None and now - self.updated < 5:
+            # Low-pass only the rendered arrow. Keep the raw channels for analysis.
+            fraction = 1 - math.exp(-(now - self.updated) / 0.55)
+            vector = tuple(a + fraction * (b - a) for a, b in zip(self.vector, vector))
+        return Indicator(vector, now)
+
+    def opacity(self, now):
+        return 0 if self.updated is None else min(1, max(0, (5 - (now - self.updated)) / 3))
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,25 +73,33 @@ class Pose:
     accel: Triple | None = None
     yaw_rate: float | None = None
     speed_source: str = ""
+    speed_arrow: Indicator = Indicator()
+    accel_arrow: Indicator = Indicator()
+    yaw_arrow: Indicator = Indicator()
 
     def advance(self, previous: Packet | None, pkt: Packet):
         gyro = pkt.vector(GYRO)
         rotation = self.integrated
         if gyro:
-            dt = min(1.0, pkt.seconds - previous.seconds) if previous else 0
+            dt = min(1.0, pkt.timeline - previous.timeline) if previous else 0
             angles = rotation or (0, 0, 0)
             rotation = tuple((v + rate * dt + 180) % 360 - 180 for v, rate in zip(angles, gyro))
         orientation = attitude(pkt.vector(QUAT))
         velocity = gps_delta(previous, pkt) if previous else None
         source = "GPS" if velocity else "Telemetry"
         velocity = velocity or pkt.vector(VELOCITY)
+        accel = pkt.vector(XYZ)
+        yaw = pkt.values["GYRO_Y"]
         return Pose(
             orientation,
             rotation,
             velocity,
-            pkt.vector(XYZ),
-            pkt.values["GYRO_Y"],
-            source if velocity else "",
+            accel,
+            yaw,
+            source if velocity else self.speed_source,
+            self.speed_arrow.sample(velocity, pkt.timeline),
+            self.accel_arrow.sample(accel, pkt.timeline),
+            self.yaw_arrow.sample((0, 0, yaw) if yaw is not None else None, pkt.timeline),
         )
 
 
@@ -74,10 +110,15 @@ class PlotData:
     trail: tuple[Fix, ...] = ()
     changes: tuple[tuple[float, str], ...] = ()
     pose: Pose = Pose()
+    approach: tuple[Packet, ...] = ()
+    current: Packet | None = None
+    delayed: int = 0
+    partial: int = 0
+    fixes: int = 0
 
     @property
     def latest(self):
-        return self.packets[-1] if self.packets else None
+        return self.current or (self.packets[-1] if self.packets else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +182,9 @@ class Flight:
         self.changes = []
         self.status = Status()
         self.pose = Pose()
+        self.approach = ()
+        self.head = None
+        self.fixes = self.delayed = self.partial = 0
         self._snapshot = None
 
     def _set_status(self, new, timestamp):
@@ -150,33 +194,56 @@ class Flight:
         self.status = new
 
     def reply(self, text):
-        now = self.samples[-1].seconds if self.samples else 0
+        now = self.samples[-1].timeline if self.samples else 0
         self._set_status(self.status.with_reply(text), now)
 
     def needs_reset(self, pkt):
-        return bool(
-            self.samples
-            and (pkt.identity != self.samples[-1].identity or pkt.seconds < self.samples[-1].seconds)
-        )
+        return starts_new_flight(self.head, pkt)
 
     def add(self, pkt):
         if self.needs_reset(pkt):
             raise ValueError("A new flight must start at this packet")
-        was_landed = self.status.phase == "LANDED"
-        self._set_status(self.status.with_packet(pkt), pkt.seconds)
-        if pkt.gps and not was_landed:
+        last = self.samples[-1].timeline if self.samples else None
+        stamp = next_stamp(last, pkt.seconds)
+        delayed = self.head is not None and (
+            pkt.seconds < self.head.seconds
+            or (pkt.seconds == self.head.seconds and pkt.serial < self.head.serial)
+        )
+        if delayed or stamp != pkt.seconds:
+            pkt = replace(pkt, plot_s=stamp, delayed=delayed)
+        self.samples.append(pkt)
+        self.count += 1
+        self.partial += bool(pkt.repaired)
+        self._snapshot = None
+        # Archive delayed frames in receive order, but never rewind the phase,
+        # vehicle location, camera indicators or manual-control acknowledgement.
+        if delayed:
+            self.delayed += 1
+            return
+        self._set_status(self.status.with_packet(pkt), stamp)
+        if pkt.gps and not self.approach:
             if len(self.trail) >= 4096:
                 self.trail = self.trail[::2]
             self.trail.append(pkt.gps)
-        self.pose = self.pose.advance(self.samples[-1] if self.samples else None, pkt)
-        self.samples.append(pkt)
-        self.count += 1
-        self._snapshot = None
+            self.fixes += 1
+        if self.status.phase == "LANDED" and not self.approach:
+            self.approach = tuple(self.samples)
+        self.pose = self.pose.advance(self.head, pkt)
+        self.head = pkt
 
     def freeze(self):
         if self._snapshot is None:
             self._snapshot = PlotData(
-                tuple(self.samples), self.count, tuple(self.trail), tuple(self.changes), self.pose
+                tuple(self.samples),
+                self.count,
+                tuple(self.trail),
+                tuple(self.changes),
+                self.pose,
+                self.approach,
+                self.head,
+                self.delayed,
+                self.partial,
+                self.fixes,
             )
         return self._snapshot
 
@@ -208,6 +275,9 @@ class Screen:
     responses: tuple[Entry, ...] = ()
     transfer: int | None = None
     pressure_count: int | None = None
+    profile_info: str = ""
+    pressure_locked: bool = False
+    pressure_reference: str = "launch"
     rejected: int = 0
     replay: bool = False
 
@@ -227,21 +297,27 @@ class Screen:
 
 
 class Player:
-    def __init__(self, packets, capacity=500, label="Demo"):
+    def __init__(self, packets, capacity=500, label="Demo", report=None):
         self.capacity = capacity
         self.rate = 1
         self.generation = 0
-        self.load(packets, label)
+        self.load(packets, label, report)
 
     def load_csv(self, text, label):
-        self.load(read_flight(text), label)
+        report = ImportReport()
+        self.load(read_flight(text, report=report), label, report)
 
-    def load(self, packets, label):
+    def load(self, packets, label, report=None):
         if not packets:
             raise ValueError("Empty flight")
         self.label = label
         self.packets = packets
-        self.stamps = [p.seconds for p in packets]
+        self.report = report or ImportReport()
+        self.stamps = []
+        stamp = None
+        for packet in packets:
+            stamp = next_stamp(stamp, packet.seconds)
+            self.stamps.append(stamp)
         self.start, self.finish = self.stamps[0], self.stamps[-1]
         self.flight = Flight(self.capacity)
         self.generation += 1
@@ -261,6 +337,10 @@ class Player:
         self.running = False
         self._go(time_s)
 
+    def step(self, by):
+        index = min(len(self.stamps) - 1, max(0, self.flight.count - 1 + by))
+        self.seek(self.stamps[index])
+
     def toggle(self):
         if self.position >= self.finish:
             self.seek(self.start)
@@ -279,4 +359,5 @@ class Player:
             connection="Replay",
             generation=self.generation,
             replay=True,
+            rejected=self.report.skipped,
         )

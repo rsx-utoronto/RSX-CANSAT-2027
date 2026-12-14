@@ -1,4 +1,4 @@
-"""Audit or package an existing offline XYZ cache. No tile service or Internet needed."""
+"""Select, prepare, audit and package an offline XYZ cache before a flight."""
 
 import argparse
 import sys
@@ -7,19 +7,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from flight.geo import IMAGE_SUFFIXES, MAX_TILE_BYTES, TILE, DirectoryTiles, project
-
-
-def extent(bounds, zoom):
-    """Inclusive XYZ rectangle covering south, west, north, east."""
-    if not bounds:
-        return (0, 0, 2**zoom - 1, 2**zoom - 1)
-    s, w, n, e = bounds
-    if not (-90 <= s <= n <= 90 and -180 <= w <= e <= 180):
-        raise ValueError("Use south <= north and west <= east within valid lat/lon ranges")
-    ax, ay = project((n, w), zoom)
-    bx, by = project((s, e), zoom)
-    return tuple(max(0, min(2**zoom - 1, int(x // TILE))) for x in (ax, ay, bx, by))
+from desktop.tile_source import FORMATS, coverage, download, extent, url_list
+from flight.geo import IMAGE_SUFFIXES, MAX_TILE_BYTES, DirectoryTiles
 
 
 def audit(root, zooms=(1, 20), bounds=None):
@@ -90,9 +79,44 @@ def main():
     parser.add_argument("--zooms", nargs=2, type=int, default=(1, 20), metavar=("MIN", "MAX"))
     parser.add_argument("--zip", type=Path, help="build a new ZIP for replay or the Pi")
     parser.add_argument("--credit", help="short provider credit; defaults to the cache's attribution.txt")
+    parser.add_argument("--select", action="store_true", help="open the native touch area selector")
+    parser.add_argument("--template", help="authorized XYZ provider URL, with {z}, {x} and {y}")
+    parser.add_argument("--format", choices=tuple(FORMATS), default="simple", help="format of the URL list")
+    parser.add_argument("--urls", type=Path, help="write a new URL list without fetching tiles")
+    parser.add_argument(
+        "--download", action="store_true", help="download missing tiles from the chosen provider"
+    )
+    parser.add_argument("--interval", type=float, default=0.5, help="minimum interval between requests (s)")
     parser.add_argument("--strict", action="store_true", help="fail if the selected rectangle has holes")
     args = parser.parse_args()
     try:
+        if args.select:
+            from desktop.tile_planner import run
+
+            run(args)
+            return
+        if args.urls:
+            data = url_list(args.template, args.bounds, args.zooms, args.format)
+            with args.urls.open("xb") as out:
+                out.write(data)
+            print(f"{coverage(args.bounds, args.zooms)[1]} URLs written to {args.urls}")
+            if not args.download and not args.zip and not args.strict:
+                return
+        if args.download:
+
+            def progress(n, count, totals):
+                if n == count or n == 1 or n % 20 == 0:
+                    print(f"{n}/{count} · {dict(totals)}", flush=True)
+
+            download(
+                args.directory,
+                args.template,
+                args.bounds,
+                args.zooms,
+                args.credit,
+                interval=args.interval,
+                progress=progress,
+            )
         tiles, missing = audit(args.directory, args.zooms, args.bounds)
         if not tiles or (args.strict and missing):
             raise ValueError(f"{len(tiles)} available tiles; missing {missing} in requested rectangle")

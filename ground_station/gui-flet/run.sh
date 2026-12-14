@@ -12,5 +12,7 @@ fi
 # On a Wayland desktop prefer XWayland for positioning. This affects this app only.
 if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && [ -z "${GDK_BACKEND:-}" ]; then
     export GDK_BACKEND=x11
+elif [ -n "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ] && [ -z "${GDK_BACKEND:-}" ]; then
+    export GDK_BACKEND=wayland
 fi
 exec .venv/bin/python -B src/main.py "$@"

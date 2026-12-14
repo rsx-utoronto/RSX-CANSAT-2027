@@ -1,10 +1,8 @@
 """Touch-first Command Center. A click submits an intent, never writes a serial port."""
 
-import math
-
 import flet as ft
 
-from ui.common import BOLD, Header, box, button, call, label, row
+from ui.common import BOLD, Header, box, button, call, input_border, input_colors, label, number_pad, row
 
 from .wire import RELEASES, SENSORS, SERVOS, Request, encode
 
@@ -33,6 +31,8 @@ REVIEWS = {
 
 
 class LogPane:
+    PAGE = 120
+
     def __init__(self, owner, satellite, w, h):
         p = owner.p
         self.owner = owner
@@ -45,16 +45,47 @@ class LogPane:
         title = label(name, 18, p.text, BOLD, expand=True)
         self.body = ft.ListView(expand=True, auto_scroll=not self.hold, spacing=8)
         header = row([title, self.pause, follow], gap=6)
-        self.control = box(
-            p, ft.Column([header, ft.Divider(height=1, color=p.line), self.body], spacing=10), w, h, 14
+        self.earlier = button(
+            p, "", call(self.browse, -1), icon=ft.Icons.CHEVRON_LEFT, width=48, tip="Older entries"
         )
+        self.later = button(
+            p, "", call(self.browse, 1), icon=ft.Icons.CHEVRON_RIGHT, width=48, tip="Newer entries"
+        )
+        self.range = label("", 14, p.quiet, expand=True, text_align=ft.TextAlign.CENTER)
+        self.pages = row([self.earlier, self.range, self.later], visible=False)
+        self.control = box(
+            p,
+            ft.Column([header, ft.Divider(height=1, color=p.line), self.body, self.pages], spacing=8),
+            w,
+            h,
+            14,
+        )
+
+        self.control.bgcolor = p.role("logs", "background", p.card)
+
+    @property
+    def history(self):
+        return self.owner.state.responses if self.satellite else self.owner.state.messages
+
+    def browse(self, by):
+        if not self.hold:
+            self.toggle()
+        records, end = self.owner.held[self.satellite]
+        # Page backwards from the newest row so the first, partial page
+        # doesn't steal entries from the next one.
+        first_end = len(records) % self.PAGE or self.PAGE
+        end = min(len(records), max(first_end, end + by * self.PAGE))
+        self.owner.held[self.satellite] = records, end
+        self.render()
+        if self.body.parent:
+            self.owner.page.run_task(self.body.scroll_to, 0)
 
     def toggle(self):
         if self.hold:
             self.resume()
         else:
             self.hold = True
-            self.owner.held[self.satellite] = self.shown
+            self.owner.held[self.satellite] = self.history, len(self.history)
             self.pause.content = "Held"
             self.body.auto_scroll = False
 
@@ -74,9 +105,13 @@ class LogPane:
 
     def render(self):
         p = self.owner.p
-        entries = (self.owner.state.responses if self.satellite else self.owner.state.messages)[-160:]
-        if self.hold:
-            entries = self.owner.held[self.satellite]
+        records, end = self.owner.held.get(self.satellite, (self.history, len(self.history)))
+        start = max(0, end - self.PAGE)
+        entries = records[start:end]
+        self.pages.visible = len(records) > self.PAGE
+        self.earlier.disabled = start == 0
+        self.later.disabled = end == len(records)
+        self.range.value = f"{start + 1}–{end}  /  {len(records)}"
         if entries == self.shown:
             return
         common = 0
@@ -86,7 +121,9 @@ class LogPane:
             common += 1
         del self.body.controls[common:]
         for entry in entries[common:]:
-            color = p.danger if entry.error else (p.accent if entry.text.startswith("TX  ") else p.text)
+            role = ("sat_" if self.satellite else "gui_") + ("error" if entry.error else "normal")
+            default = p.danger if entry.error else (p.accent if entry.text.startswith("TX  ") else p.text)
+            color = p.role("logs", role, default)
             text = f"{entry.text}   ×{entry.repeats}" if entry.repeats > 1 else entry.text
             self.body.controls.append(
                 ft.Row(
@@ -131,6 +168,9 @@ class Operator:
         }
         self.panes = []
         self.held = {}
+        self.selected_ids = set()
+        self.profile_picker = ft.FilePicker()
+        page.services.append(self.profile_picker)
         self.form_key = None
         self.confirmation = None
 
@@ -165,6 +205,70 @@ class Operator:
         if self.restart_live:
             await self.restart_live()
 
+    def profiles(self):
+        state, p = self.state, self.p
+        if state.pressure_locked:
+            self.alert("Disable pressure streaming before changing the profile.")
+            return
+
+        def choose(name, reference=None):
+            self.page.pop_dialog()
+            self.submit("load_profile", (name, reference or state.pressure_reference))
+
+        async def pick(e):
+            self.page.pop_dialog()
+            try:
+                files = await self.profile_picker.pick_files(
+                    file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=["txt", "csv"]
+                )
+                if files and files[0].path:
+                    self.source.submit(
+                        Request(state.generation, "load_profile", (files[0].path, state.pressure_reference))
+                    )
+            except (OSError, RuntimeError) as exc:
+                self.alert(str(exc))
+
+        dialog = ft.AlertDialog(
+            title=label("Pressure rehearsal", 22, p.text, BOLD),
+            bgcolor=p.card,
+            scrollable=True,
+            content=ft.Column(
+                [
+                    ft.Text(state.profile_info, color=p.text),
+                    row(
+                        [
+                            button(p, "Demo · 56 s", call(choose, "demo"), expand=True),
+                            button(p, "Rehearsal · 156 s", call(choose, "rehearsal"), expand=True),
+                        ]
+                    ),
+                    button(p, "Open SIMP file…", pick, kind="tint", icon=ft.Icons.FOLDER_OPEN),
+                    ft.Text("Altitude reference · built-in SIM only", color=p.quiet),
+                    row(
+                        [
+                            button(
+                                p,
+                                title,
+                                call(choose, "current", mode),
+                                expand=True,
+                                kind="accent" if state.pressure_reference == mode else "normal",
+                            )
+                            for mode, title in (("launch", "First pressure"), ("sea_level", "Sea level"))
+                        ]
+                    ),
+                    ft.Text(
+                        "Sea level uses 101325 Pa. Changing the reference does not alter the pressure values sent.",
+                        color=p.quiet,
+                    ),
+                ],
+                width=405,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            ),
+            actions=[button(p, "Close", call(self.page.pop_dialog))],
+        )
+        self.page.show_dialog(dialog)
+        return dialog
+
     def request(self, action, *fields):
         args = tuple(self.edit[k] for k in fields)
         self.submit(action, args)
@@ -172,7 +276,11 @@ class Operator:
     def submit(self, action, args=()):
         if action == "forward":
             args = (self.state.forward_epoch,)
-        ticket = Request(self.state.generation, action, args)
+        selected = (
+            action not in ("camera", "release")
+            or ("camera" if action == "camera" else "device") in self.selected_ids
+        )
+        ticket = Request(self.state.generation, action, args, selected=selected)
         local = action in (
             "forward",
             "end_forward",
@@ -181,9 +289,11 @@ class Operator:
             "connect",
             "refresh",
             "tuning",
+            "load_profile",
         )
         try:
-            wire = "" if local else encode(self.cfg.team, action, args, ids=self.cfg.mechanism_ids)
+            ids = self.cfg.ids_for(action, selected=selected)
+            wire = "" if local else encode(self.cfg.team, action, args, ids=ids)
         except (ValueError, IndexError) as exc:
             self.alert(str(exc))
             return
@@ -235,63 +345,11 @@ class Operator:
         return dialog
 
     def keypad(self, key, title, control):
-        p = self.p
-        field = ft.TextField(
-            value=self.edit[key],
-            label=title,
-            text_size=21,
-            keyboard_type=ft.KeyboardType.NUMBER,
-            dense=True,
-            height=52,
-        )
-
-        def press(char):
-            field.error = None
-            result = field.value or ""
-            if char == "Clear":
-                result = ""
-            elif char == "Back":
-                result = result[:-1]
-            elif char == "±":
-                result = result[1:] if result.startswith("-") else "-" + result
-            elif char != "." or "." not in result:
-                result += char
-            field.value = result[:20]
-
-        def apply():
-            value = (field.value or "").strip()
-            try:
-                if value and not math.isfinite(float(value)):
-                    raise ValueError()
-            except ValueError:
-                field.error = "Enter a finite number"
-                return
+        def apply(value):
             self.edit[key] = value
             control.content = value or title
-            self.page.pop_dialog()
 
-        keys = [
-            row([button(p, char, call(press, char), expand=True) for char in line], gap=6)
-            for line in (
-                ("7", "8", "9", "Back"),
-                ("4", "5", "6", "Clear"),
-                ("1", "2", "3", "±"),
-                ("0", "."),
-            )
-        ]
-        dialog = ft.AlertDialog(
-            bgcolor=p.card,
-            scrollable=True,
-            inset_padding=12,
-            content_padding=16,
-            content=ft.Column([field, *keys], tight=True, width=332, spacing=5),
-            actions=[
-                button(p, "Cancel", call(self.page.pop_dialog)),
-                button(p, "Apply", call(apply), kind="accent"),
-            ],
-        )
-        self.page.show_dialog(dialog)
-        return dialog
+        return number_pad(self.page, self.p, self.edit[key], title, apply)
 
     def text_pad(self, control):
         """An optional software keyboard for a Pi running without an OS keyboard."""
@@ -354,6 +412,7 @@ class Operator:
     def select(self, key, title, options):
         async def change(e):
             self.edit[key] = e.control.value
+            self.selected_ids.add(key)
 
         return ft.Dropdown(
             label=title,
@@ -363,8 +422,10 @@ class Operator:
             height=55,
             options=[ft.DropdownOption(key=str(v), text=name) for v, name in options],
             on_select=change,
-            color=self.p.text,
-            border=ft.OutlineInputBorder(side=ft.BorderSide(color=self.p.line), border_radius=10),
+            color=self.p.input_text or self.p.text,
+            fill_color=self.p.role("inputs", "background", None),
+            hover_color=self.p.role("inputs", "focus_background", None),
+            border=input_border(self.p),
             content_padding=ft.Padding.symmetric(horizontal=12, vertical=5),
             disabled=key == "port" and bool(self.state.connection),
         )
@@ -443,8 +504,25 @@ class Operator:
         elif self.section == 2:
             fields = [
                 pair("Set time", "time", "time", "Clock", ("UTC", "GPS")),
-                pair(
-                    "Set simulation", "mode", "mode", "Pressure profile", ("ENABLE", "ACTIVATE", "DISABLE")
+                row(
+                    [
+                        self.select(
+                            "mode",
+                            "SIM · "
+                            + ("sea level" if s.pressure_reference == "sea_level" else "first pressure"),
+                            [(v, v) for v in ("ENABLE", "ACTIVATE", "DISABLE")],
+                        ),
+                        button(
+                            p,
+                            "Profile",
+                            call(self.profiles),
+                            kind="tint",
+                            tip=s.profile_info,
+                            disabled=s.pressure_locked,
+                        ),
+                        send("Set simulation", "mode", "mode", enabled=linked),
+                    ],
+                    gap=6,
                 ),
                 pair("Set control", "control", "control", "Flight control", ("AUTONOMOUS", "MANUAL")),
                 hint("GPS target · latitude, longitude and radius (m)"),
@@ -509,11 +587,11 @@ class Operator:
 
             message = ft.TextField(
                 label="Custom message",
+                **input_colors(p),
                 value=self.edit["custom"],
                 expand=True,
                 on_change=edit_message,
                 height=54,
-                border=ft.OutlineInputBorder(border_radius=10),
             )
             fields = [
                 hint("Joystick · sensitivity and polling interval (ms)"),
@@ -531,7 +609,11 @@ class Operator:
                     or bool(linked and not s.stopped and s.joystick and s.status.control == "MANUAL"),
                     kind="tint",
                 ),
-                hint("Forwarding needs a connected joystick and confirmed manual mode."),
+                hint(
+                    "Manual confirmation required · joystick buttons use "
+                    + self.cfg.ids_for("release", joystick=True)
+                    + " IDs."
+                ),
                 row(
                     [
                         message,
@@ -658,7 +740,7 @@ class Operator:
                 logs = ft.Column([tabs, log(self.tab == 1, body_h - 56)], spacing=8)
                 body = row([tasks, task, logs], gap=pad)
         self.form_key = None
-        self.progress = label("", 18, p.text, BOLD)
+        self.progress = label("", 18, p.role("logs", "overlay_text", p.text), BOLD)
         self.mask = ft.Container(
             box(
                 p,
@@ -675,7 +757,7 @@ class Operator:
                 w=min(450, avail),
             ),
             alignment=ft.Alignment.CENTER,
-            bgcolor=ft.Colors.with_opacity(0.88, p.bg),
+            bgcolor=p.role("logs", "overlay_background", ft.Colors.with_opacity(0.88, p.bg)),
             visible=self.state.transfer is not None,
             left=0,
             right=0,
@@ -712,6 +794,9 @@ class Operator:
             s.stopped,
             s.status.control,
             s.status.calibration,
+            s.profile_info,
+            s.pressure_reference,
+            s.pressure_locked,
             s.forwarding,
             s.joystick is None,
             self.section,

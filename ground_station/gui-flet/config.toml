@@ -6,10 +6,17 @@ output = "output"
 tiles = "tiles"
 # profile = "my_pressure_profile.txt"   # A built-in synthetic curve is used if unset.
 # Match the operator's receiver before bench testing. See README.
-mechanism_ids = "numeric"  # or "labels" for the old dropdown's literal text
+# **CHECK:** confirm the receiver format using an isolated peer before field use.
+# "legacy" starts numeric and switches to text after a dropdown selection.
+mechanism_ids = "numeric"  # numeric, labels, legacy
+# camera_ids = "labels"    # omit to inherit mechanism_ids
+joystick_ids = "numeric"   # numeric or labels, independent of the dropdowns
+pressure_reference = "launch"  # built-in SIM: launch or sea_level (101325 Pa)
 history_samples = 500
 view_seconds = 50
 stale_seconds = 3.0
+summary_strip = true
+phase_pulse = true
 
 [windows.live_data]
 resolution = [1600, 900]
@@ -28,10 +35,23 @@ zoom = 15
 [map.tile_checker]
 enabled = true
 
-# Optional X-column ranges by zoom. End indices are exclusive.
-# [map.tile_checker.ranges]
-# 15 = [9135, 9140]
+# 2026 site coverage. End columns are exclusive. Remove these entries to
+# check just the starting tile, or replace them for your own site.
+[map.tile_checker.ranges]
+12 = [1141, 1143]
+13 = [2283, 2285]
+14 = [4567, 4570]
+15 = [9135, 9140]
+16 = [18271, 18280]
+17 = [36542, 36559]
+18 = [73085, 73117]
+19 = [146170, 146234]
 
 # Override selected design colors with CSS hex values.
 # [themes.night]
 # accent = "#66E4CD"
+# [themes.night.graph]
+# pen_width = 2.5
+# pen_colors = ["#69E4CB", "#85B9FF", "#FFD37E"]
+# background = "#142435"
+# axis_text = "#ABC0D2"

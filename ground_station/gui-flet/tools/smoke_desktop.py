@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from desktop.launch import launch
 from desktop.settings import Display, Options
 from flight.telemetry import read_flight
+from ui.chart_tools import axes_dialog, export_dialog
 
 
 async def wait_for(condition, timeout=8):
@@ -56,6 +57,11 @@ async def exercise(views, output, full):
     assert console.edit["custom"] == "CMD,1011,TEST"
     console.switch(2)
     await asyncio.sleep(0.3)
+    profile = console.profiles()
+    await capture("profiles", console)
+    await profile.content.controls[1].controls[1].on_click(None)
+    await wait_for(lambda: "156 samples" in console.state.profile_info)
+    print("PASS: select long rehearsal on operator without transmitting pressure", flush=True)
     for key, chars, control in zip(
         ("lat", "lon", "radius"),
         ("38.376", "79.607±", "120"),
@@ -78,6 +84,25 @@ async def exercise(views, output, full):
     live.expand("details")
     await capture("details", live)
     live.expand("details")
+    live.expand(1)
+    await capture("battery", live)
+    chart = live.instruments[0]
+    dialog = axes_dialog(chart)
+    await dialog.content.controls[3].controls[2].on_click(None)
+    await capture("battery-axes", live)
+    await dialog.actions[-1].on_click(None)
+    assert (1, 0) in live.nav.axes and (1, 1) not in live.nav.axes
+    await capture("battery-fixed", live)
+    png = await chart.image.capture(pixel_ratio=1)
+    assert png[:4] == b"\x89PNG"
+    if output:
+        (output / "native-chart.png").write_bytes(png)
+    download = export_dialog(chart)
+    await capture("export", live)
+    await download.actions[0].on_click(None)
+    live.navigate("follow")
+    live.expand(1)
+    print("PASS: native dual axes, one fixed scale, plot PNG and export dialog", flush=True)
     console.switch(4)
     review = console.submit("servo", ("2", "20"))
     await capture("review", console)
@@ -132,6 +157,8 @@ async def exercise(views, output, full):
         await wait_for(lambda: live.state.flight.count >= 61, timeout=30)
         assert live.state.status.phase == "LANDED" and live.state.rejected == 0
         assert live.state.flight.latest.serial == 61
+        assert live.state.flight.approach[-1].seconds == 52
+        await capture("landing", live)
         print(
             "PASS: inspection during acquisition, stale warning, log exchange and real-time landing",
             flush=True,

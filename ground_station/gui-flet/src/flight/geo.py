@@ -36,6 +36,7 @@ class Viewport:
         self.center = center
         self.zoom = zoom
         self.tracking = True
+        self.resume_after = None
 
     def local(self, geo, w, h):
         x, y = project(geo, self.zoom)
@@ -47,8 +48,10 @@ class Viewport:
         x, y = project(self.center, self.zoom)
         self.center = inverse(x - dx, y - dy, self.zoom)
         self.tracking = False
+        self.resume_after = None
 
-    def fit_circle(self, target, w, h):
+    def fit_circle(self, target, w, h, *, until=None):
+        self.resume_after = until
         self.center = target[:2]
         self.tracking = False
         self.zoom = 1
@@ -56,6 +59,13 @@ class Viewport:
             if target[2] / resolution(target[0], z) <= min(w, h) * 0.37:
                 self.zoom = z
                 break
+
+    def follow(self, fixes, point):
+        if self.resume_after is not None and self.resume_after != fixes:
+            self.tracking = True
+            self.resume_after = None
+        if self.tracking:
+            self.center = point
 
     def tiles(self, w, h):
         cx, cy = project(self.center, self.zoom)
@@ -98,7 +108,12 @@ class DirectoryTiles:
                 total += 1
                 col = self.path / str(z) / str(x)
                 try:
-                    if not any(p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES for p in col.iterdir()):
+                    if not any(
+                        p.is_file()
+                        and p.suffix.lower() in IMAGE_SUFFIXES
+                        and 0 < p.stat().st_size <= MAX_TILE_BYTES
+                        for p in col.iterdir()
+                    ):
                         missing += 1
                 except OSError:
                     missing += 1

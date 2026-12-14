@@ -43,7 +43,11 @@ class Review:
         )
         controls = [
             button(p, "", call(self.restart), width=48, icon=ft.Icons.REPLAY, tip="Restart replay"),
+            button(
+                p, "", call(self.step, -1), icon=ft.Icons.SKIP_PREVIOUS, width=48, tip="Previous packet"
+            ),
             self.play,
+            button(p, "", call(self.step, 1), icon=ft.Icons.SKIP_NEXT, width=48, tip="Next packet"),
             button(p, "−5 s", call(self.skip, -5)),
             button(p, "+5 s", call(self.skip, 5)),
             self.rate,
@@ -85,8 +89,10 @@ class Review:
 
     def update(self):
         self.play.content.icon = ft.Icons.PAUSE if self.player.running else ft.Icons.PLAY_ARROW
-        self.caption.value = self.player.label
-        self.caption.tooltip = self.player.label
+        summary = self.player.report.summary()
+        self.caption.value = self.player.label + (" · " + summary if summary else "")
+        self.caption.tooltip = self.caption.value + " " + self.player.report.first_issue
+        self.caption.color = self.owner.p.amber if summary else self.owner.p.text
         self.clock.value = f"{hms(self.player.position - self.player.start)} / {hms(self.player.finish - self.player.start)}"
         self.rate.content = f"{self.player.rate:g}×"
         if not self.sliding:
@@ -100,7 +106,7 @@ class Review:
     def toggle(self):
         self.mark = time.monotonic()
         if self.player.position >= self.player.finish:
-            self.owner.nav.reset()
+            self.owner.nav.unpin()
         self.player.toggle()
         self.update()
 
@@ -109,14 +115,19 @@ class Review:
         self.player.rate = speeds[(speeds.index(self.player.rate) + 1) % len(speeds)]
         self.update()
 
+    def step(self, by):
+        self.player.step(by)
+        self.owner.nav.unpin()
+        self.owner.refresh(True)
+
     def skip(self, seconds):
         self.player.seek(self.player.position + seconds)
-        self.owner.nav.reset()
+        self.owner.nav.unpin()
         self.owner.refresh(True)
 
     def restart(self):
         self.player.seek(self.player.start)
-        self.owner.nav.reset()
+        self.owner.nav.unpin()
         self.owner.refresh(True)
 
     async def grab(self, e):
@@ -125,7 +136,7 @@ class Review:
 
     async def seek(self, e):
         self.player.seek(float(e.control.value))
-        self.owner.nav.reset()
+        self.owner.nav.unpin()
         self.owner.refresh(True)
 
     async def release(self, e):
@@ -162,6 +173,14 @@ class Review:
             else:
                 self.player.load_csv(data.decode("utf-8-sig"), file.name)
                 self.owner.show_new_flight()
+                if note := self.player.report.first_issue:
+                    self.owner.page.show_dialog(
+                        ft.AlertDialog(
+                            title=ft.Text("Recording opened with warnings"),
+                            content=ft.Text(f"{self.player.report.summary()}\n{note}"),
+                            actions=[ft.TextButton("OK", on_click=call(self.owner.page.pop_dialog))],
+                        )
+                    )
         except (ValueError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
             self.owner.page.show_dialog(
                 ft.AlertDialog(

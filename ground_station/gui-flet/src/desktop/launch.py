@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import importlib
+import importlib.util
 import logging
 import os
 import signal
@@ -24,9 +26,9 @@ logger = logging.getLogger(__name__)
 
 def native_environment():
     # Flet may otherwise transparently start a web server on headless machines.
-    if sys.platform.startswith("linux") and not os.getenv("DISPLAY"):
+    if sys.platform.startswith("linux") and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         raise RuntimeError(
-            "Run in the Pi desktop with DISPLAY set (X11 or XWayland). "
+            "Run in a graphical desktop (X11, XWayland or Wayland). "
             "For browser replay use the separately published static app."
         )
     for name in (
@@ -38,6 +40,34 @@ def native_environment():
     ):
         if name in os.environ:
             raise RuntimeError(f"Unset {name} and launch with python src/main.py")
+
+
+@contextlib.contextmanager
+def native_backend():
+    """Flet 1.1.4's Linux desktop check only recognizes X11.
+
+    Keep the fix local to the lifetime of the native window group, including
+    viewer restarts. Do not invent a DISPLAY or edit the installed package.
+    """
+    native_environment()
+    if not (sys.platform.startswith("linux") and os.getenv("WAYLAND_DISPLAY") and not os.getenv("DISPLAY")):
+        yield
+        return
+    runtime = importlib.import_module("flet.app")
+    check = runtime.is_linux_server
+    try:
+        runtime.is_linux_server = lambda: False
+        yield
+    finally:
+        runtime.is_linux_server = check
+
+
+async def open_analysis(program):
+    """Run a local chart generated from numeric data in a separate GUI process."""
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-I", "-", stdin=asyncio.subprocess.PIPE)
+    await proc.communicate(program)
+    if proc.returncode:
+        raise RuntimeError("Matplotlib closed with an error; check the desktop plotting backend.")
 
 
 def open_tiles(cfg):
@@ -60,12 +90,21 @@ def open_tiles(cfg):
 
 async def launch(cfg, placement, *, player=None, simulate=False, joystick=True, on_ready=None):
     """Stop all windows on a primary close. The optional model can close on its own."""
-    native_environment()
+    with native_backend():
+        await _windows(cfg, placement, player, simulate, joystick, on_ready)
+
+
+async def _windows(cfg, placement, player, simulate, joystick, on_ready):
+    analysis = (
+        open_analysis
+        if not getattr(sys, "frozen", False) and importlib.util.find_spec("matplotlib")
+        else None
+    )
     if player and ("command_panel" in placement or simulate):
         raise ValueError("Replay cannot share a live session")
     if not set(placement).intersection(("command_panel", "live_data")):
         raise ValueError("Choose at least one primary window")
-    look = Appearance(cfg.theme, cfg.colors)
+    look = Appearance(cfg.theme, cfg.colors, summary=cfg.summary_strip, pulse=cfg.phase_pulse)
     tiles, warning = open_tiles(cfg)
     if warning:
         logger.warning("%s", warning)
@@ -125,6 +164,7 @@ async def launch(cfg, placement, *, player=None, simulate=False, joystick=True, 
                         zoom=cfg.zoom,
                         horizon=cfg.horizon,
                         stale=cfg.stale,
+                        analysis=analysis,
                     )
 
                 async def keyboard(e):

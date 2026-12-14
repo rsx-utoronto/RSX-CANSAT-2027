@@ -3,16 +3,16 @@
 import queue
 import threading
 import time
-from collections import deque
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 from flight.model import Entry, Flight, Screen
 from flight.telemetry import decode_line
 
-from .devices import Radio, Stick, clean_axes, detect_ports
+from .devices import BadFrame, Radio, Stick, clean_axes, detect_ports
 from .journal import Journal
-from .simulation import Simulator, default_profile
+from .simulation import Simulator, default_profile, rehearsal_profile
 from .wire import Request, coordinates, encode, integer, load_profile
 
 SIM = ("SIM", "Built-in simulator")
@@ -34,8 +34,9 @@ class Station:
         self.rejected = 0
         self.target = None
         self.transfer = None
-        self.events = deque(maxlen=500)
-        self.replies = deque(maxlen=500)
+        self.events = []
+        self.replies = []
+        self._history = None
         self.axes = None
         self.sensitivity = 0.05
         self.interval = 0.020
@@ -43,28 +44,52 @@ class Station:
         self.forward_epoch = 0
         self._sent_axes = [None] * 3
         self.profile = ()
+        self.profile_name = "Unavailable"
+        self.reference = options.pressure_reference
         self.stop_profile()
         self.note("Station ready · all log times in UTC")
         try:
-            if options.profile is None:
-                self.profile = default_profile()
-            else:
-                self.profile = load_profile(options.profile.read_text(encoding="utf-8-sig"), options.team)
+            self.select_profile(options.profile or "demo", self.reference)
         except (ValueError, OSError) as exc:
             self.note(f"Pressure profile unavailable: {exc}", error=True)
-        else:
-            profile = options.profile.name if options.profile else "synthetic"
-            self.note(f"Pressure profile · {profile} · {len(self.profile)} samples")
 
-    def note(self, message, *, error=False, inbound=False):
+    def select_profile(self, path, reference):
+        if self.awaiting_pressure or self.profile_index is not None:
+            raise ValueError("Disable pressure streaming before changing the profile")
+        if reference not in ("launch", "sea_level"):
+            raise ValueError("Select an altitude reference")
+        if path == "demo":
+            samples, name = default_profile(), "Demo"
+        elif path == "rehearsal":
+            samples, name = rehearsal_profile(), "Rehearsal"
+        elif path == "current":
+            samples, name = self.profile, self.profile_name
+        else:
+            file = Path(path)
+            if file.stat().st_size > 4 * 1024 * 1024:
+                raise ValueError("Pressure file exceeds 4 MiB")
+            samples = load_profile(file.read_text(encoding="utf-8-sig"), self.cfg.team)
+            name = file.name
+        self.profile, self.profile_name, self.reference = samples, name, reference
+        if isinstance(self.link, Simulator):
+            self.link.reference = reference
+        self.note(f"Pressure profile · {name} · {len(samples)} samples · SIM: {reference}")
+
+    def note(self, message, *, error=False, inbound=False, persist=True):
+        if self.link and persist:
+            kind = "RX" if inbound else ("TX" if message.startswith("TX  ") else "Station")
+            self._save(self.recorder.activity, kind, message, error)
         entries = self.replies if inbound else self.events
         when = datetime.now(UTC).strftime("%H:%M:%S.%f")[:-3]
         repeated = 1
         if entries and entries[-1].text == message and entries[-1].error == error:
             repeated += entries.pop().repeats
         entries.append(Entry(when, message, error, repeated))
+        self._history = None
 
     def snapshot(self):
+        if self._history is None:
+            self._history = tuple(self.events), tuple(self.replies)
         return Screen(
             flight=self.flight.freeze(),
             status=self.flight.status,
@@ -79,20 +104,23 @@ class Station:
             forwarding=self.forward,
             forward_epoch=self.forward_epoch,
             ports=self.ports,
-            messages=tuple(self.events),
-            responses=tuple(self.replies),
+            messages=self._history[0],
+            responses=self._history[1],
             transfer=self.transfer,
             pressure_count=self.profile_index,
+            profile_info=f"{self.profile_name} · {len(self.profile)} samples",
+            pressure_reference=self.reference,
+            pressure_locked=self.awaiting_pressure or self.profile_index is not None,
             rejected=self.rejected,
         )
 
-    def _save(self, func, *args):
+    def _save(self, func, *args, **kwargs):
         try:
-            func(*args)
+            func(*args, **kwargs)
         except (OSError, ValueError) as exc:
             error = str(exc)
             if error != self.recorder.error:
-                self.note("Recording failed: " + error, error=True)
+                self.note("Recording failed: " + error, error=True, persist=False)
             self.recorder.error = error
 
     def stop_profile(self):
@@ -130,34 +158,40 @@ class Station:
             raise ValueError("Disconnect the current source first")
         if name not in dict(self.ports):
             raise ValueError("Refresh and select an available port")
-        peer = Simulator(self.cfg.team) if name == "SIM" else self.open_radio(name, self.cfg.baud)
+        peer = (
+            Simulator(self.cfg.team, self.reference)
+            if name == "SIM"
+            else self.open_radio(name, self.cfg.baud)
+        )
         self.link = peer
         self._next_session()
         self._save(self.recorder.probe)
         self.note(f"Connected to {name} · team {self.cfg.team}")
 
     def disconnect(self):
-        old, self.link = self.link, None
+        old = self.link
         self.session += 1
         self.stop_profile()
         self.stop_forwarding()
         if self.transfer is not None:
             self.note("Log transfer interrupted", error=True)
         self.transfer = None
-        self._save(self.recorder.close)
         if old:
             try:
                 old.close()
             except OSError as exc:
                 self.note(f"Close failed: {exc}", error=True)
             self.note("Disconnected")
+        self.link = None
+        self._save(self.recorder.close)
 
-    def send(self, action, args=()):
+    def send(self, action, args=(), *, selected=True, joystick=False):
         if not self.link:
             raise ValueError("Connect to a source first")
         if self.transfer is not None:
             raise ValueError("Log transfer in progress")
-        text = encode(self.cfg.team, action, args, ids=self.cfg.mechanism_ids)
+        ids = self.cfg.ids_for(action, selected=selected, joystick=joystick)
+        text = encode(self.cfg.team, action, args, ids=ids)
         self.link.write(text, self.clock())
         self.note("TX  " + text)
 
@@ -181,6 +215,12 @@ class Station:
                 self.stop_profile()
                 self._next_session()
                 self.note("New session · previous files retained")
+            elif action == "load_profile":
+                try:
+                    self.select_profile(*args)
+                except OSError as exc:
+                    # Local input failures do not indicate a serial link failure.
+                    raise ValueError(f"Cannot open pressure file: {exc}") from exc
             elif action == "tuning":
                 sensitivity = float(args[0])
                 if not 0 <= sensitivity <= 1:
@@ -213,7 +253,7 @@ class Station:
                     raise ValueError("Manual mode needs a connected joystick")
                 if action == "start" and isinstance(self.link, Simulator) and not self.link.ready:
                     raise ValueError("Calibrate the simulated altimeter first")
-                self.send(action, args)
+                self.send(action, args, selected=request.selected)
                 if action == "gps":
                     self.target = coordinates(*args)
                 elif action == "start":
@@ -225,7 +265,7 @@ class Station:
                     self.stop_profile()
                     self.stopped = True
                     self.stop_forwarding()
-                    self._save(self.recorder.close)
+                    self._save(self.recorder.close, keep_activity=True)
                     self.note("Session closed" if not self.recorder.error else "Check recording error")
                 elif action == "reset_processor":
                     self.stop_profile()
@@ -245,10 +285,18 @@ class Station:
                 self.disconnect()
             return False
 
+    def _reject(self, reason, raw):
+        self.rejected += 1
+        if not self.stopped:
+            self._save(self.recorder.problem, "Rejected", reason, raw)
+        self.note(f"Rejected row: {reason}", error=True)
+
     def receive(self, line):
+        if isinstance(line, BadFrame):
+            self._reject(line.reason, line.raw)
+            return
         if line is None:
-            self.note("Unreadable or oversized serial line", error=True)
-            self.rejected += 1
+            self._reject("Unreadable or oversized serial line", "")
             return
         text = line.strip()
         if self.transfer is not None or (text.startswith("$") and "$LOGFILE:BEGIN" in text):
@@ -285,10 +333,9 @@ class Station:
                 self._save(self.recorder.response, text)
         else:
             try:
-                pkt = decode_line(text)
+                pkt = decode_line(text, recover=True)
             except (ValueError, OverflowError) as exc:
-                self.rejected += 1
-                self.note(f"Rejected row: {exc}", error=True)
+                self._reject(str(exc), line)
                 return
             if self.flight.needs_reset(pkt):
                 stopped = self.stopped
@@ -296,8 +343,16 @@ class Station:
                 self.stop_profile()
                 self.stopped = stopped
                 self.note("New source or mission time reset")
+            if pkt.repaired:
+                reason = "Missing " + ", ".join(pkt.repaired)
+                if not self.stopped:
+                    self._save(self.recorder.problem, "Partial", reason, line)
+                self.note(f"Packet #{pkt.serial}: {reason}", error=True)
             self.flight.add(pkt)
-            self.last_rx = self.clock()
+            if self.flight.samples[-1].delayed:
+                self.note(f"Late packet #{pkt.serial} · recorded in receive order")
+            else:
+                self.last_rx = self.clock()
             if not self.stopped:
                 self._save(self.recorder.packet, pkt, self.flight.count, text)
         if was_manual and self.flight.status.control != "MANUAL":
@@ -343,7 +398,7 @@ class Station:
                 self.send("axis", (("ROL", "PIT", "YAW")[i], axis))
                 self._sent_axes[i] = axis
         for index in buttons:
-            self.send("release", (index,))
+            self.send("release", (index,), joystick=True)
 
 
 class Worker:

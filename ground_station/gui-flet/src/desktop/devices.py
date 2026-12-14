@@ -2,14 +2,22 @@
 
 import math
 import os
+from dataclasses import dataclass
 
 from .wire import JOYSTICK_BUTTONS
+
+
+@dataclass(frozen=True)
+class BadFrame:
+    reason: str
+    raw: bytes
 
 
 class Framer:
     """Recover at the next CR or LF after a truncated or oversized line."""
 
-    def __init__(self, limit=16384):
+    def __init__(self, limit=16384, *, preserve_errors=False):
+        self.preserve_errors = preserve_errors
         self.limit = limit
         self.buffer = bytearray()
         self.discarding = False
@@ -18,17 +26,22 @@ class Framer:
         for char in chunk:
             if char in (10, 13):
                 if self.discarding:
-                    yield None
+                    yield (
+                        BadFrame(f"Over {self.limit} bytes; prefix only", bytes(self.buffer))
+                        if self.preserve_errors
+                        else None
+                    )
                     self.discarding = False
                 elif self.buffer:
                     try:
                         yield self.buffer.decode("utf-8")
                     except UnicodeDecodeError:
-                        yield None
+                        yield (
+                            BadFrame("Invalid UTF-8", bytes(self.buffer)) if self.preserve_errors else None
+                        )
                 self.buffer.clear()
             elif not self.discarding:
                 if len(self.buffer) >= self.limit:
-                    self.buffer.clear()
                     self.discarding = True
                 else:
                     self.buffer.append(char)
@@ -46,7 +59,7 @@ class Radio:
 
         self.name = name
         self.device = device or serial.Serial(port=name, baudrate=baud, timeout=0, write_timeout=0.4)
-        self.reader = Framer()
+        self.reader = Framer(preserve_errors=True)
 
     def write(self, text, now):
         message = (text + "\r").encode("ascii")

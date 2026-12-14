@@ -39,6 +39,8 @@ def frame(
     pressure_pa=None,
     altitude_m=None,
     stage=None,
+    motion=None,
+    gps_altitude_m=None,
     mode="F",
     cameras=0,
     control="AUTONOMOUS",
@@ -48,6 +50,9 @@ def frame(
     # A small survey loop with analytic horizontal velocity and independent IMU channels.
     u = min(50, max(0, t - 2))
     moving = 2 <= t < 52
+    if motion is not None:
+        u, vertical_mps, vertical_accel = motion
+        moving = stage not in ("LAUNCH_PAD", "LANDED")
     altitude = height(t) if altitude_m is None else altitude_m
     air = pressure_pa if pressure_pa is not None else 101325 * (1 - altitude / 44330) ** 5.255
     omega = math.tau / 50
@@ -73,6 +78,9 @@ def frame(
     if not moving:
         gyros = angular = speed = [0.0] * 3
         accel = [0.0, 0.0, 9.81]
+    if motion is not None:
+        speed = [*speed[:2], vertical_mps]
+        accel = [*accel[:2], 9.81 + vertical_accel]
     amps_ma = 365 + 35 * math.sin(0.67 * t) + 91 * cameras.bit_count() + (1250 if moving else 0)
     voltage = 12.45 - 0.004 * min(t, 90) - amps_ma * 0.00015 + 0.018 * math.cos(t)
     columns = [
@@ -88,7 +96,7 @@ def frame(
         round(amps_ma),
         *(round(v, 3) for v in gyros + angular),
         hms((utc_s + t) % 86400),
-        round(598 + altitude, 1),
+        round(598 + altitude if gps_altitude_m is None else gps_altitude_m, 1),
         round(lat, 7),
         round(lon, 7),
         9 + int(2 * math.sin(0.14 * t)),

@@ -25,6 +25,9 @@ class Options:
     team: str = "1011"
     baud: int = 57600
     mechanism_ids: str = "numeric"
+    camera_ids: str | None = None
+    joystick_ids: str | None = None
+    pressure_reference: str = "launch"
     tiles: Path = ROOT / "tiles"
     output: Path = ROOT / "output"
     profile: Path | None = None
@@ -33,11 +36,21 @@ class Options:
     stale: float = 3
     theme: str = "night"
     colors: dict = field(default_factory=dict)
+    summary_strip: bool = True
+    phase_pulse: bool = True
     check_tiles: bool = True
     ranges: dict = field(default_factory=dict)
     center: tuple = CENTER
     zoom: int = 15
     windows: dict = field(default_factory=dict)
+
+    def ids_for(self, action, *, selected=True, joystick=False):
+        """A legacy dropdown starts numeric; controller buttons never select it."""
+        override = self.joystick_ids if joystick else self.camera_ids if action == "camera" else None
+        style = override or self.mechanism_ids
+        if style == "legacy":
+            return "labels" if selected and not joystick else "numeric"
+        return style
 
 
 def palette_options(config):
@@ -51,16 +64,29 @@ def palette_options(config):
         "Link": "blue",
         "Accent": "accent",
         "AlternateBase": "selected",
+        "ButtonText": "button_text",
+        "Text": "input_text",
+        "Highlight": "highlight",
+        "HighlightedText": "highlight_text",
+        "PlaceholderText": "quiet",
     }
     result = {}
     for name in THEMES:
-        old = config.get("modes", {}).get(name, {}).get("palette", {})
+        mode = config.get("modes", {}).get(name, {})
+        old = mode.get("palette", {})
         result[name] = {
             new: old[k]
             for k, new in keys.items()
             if isinstance(old.get(k), str) and re.fullmatch("#[0-9a-fA-F]{6}", old[k])
         }
-        result[name].update(config.get("themes", {}).get(name, {}))
+        overrides = dict(config.get("themes", {}).get(name, {}))
+        for group in ("logs", "status", "inputs", "graph", "visualization"):
+            tokens = {**mode.get(group, {}), **overrides.pop(group, {})}
+            if tokens:
+                if group == "graph" and "graph" in mode:
+                    tokens.setdefault("pen_width", 3)
+                result[name][group] = tokens
+        result[name].update(overrides)
     return result
 
 
@@ -79,6 +105,9 @@ def read_options(path):
         team=str(config.get("team", "1011")),
         baud=int(config.get("baud", 57600)),
         mechanism_ids=config.get("mechanism_ids", "numeric"),
+        camera_ids=config.get("camera_ids"),
+        joystick_ids=config.get("joystick_ids"),
+        pressure_reference=config.get("pressure_reference", "sea_level" if legacy_file else "launch"),
         tiles=path.parent / config.get("tiles", "media/tiles" if legacy_file else "tiles"),
         output=path.parent / config.get("output", ROOT / "output" if legacy_file else "output"),
         profile=path.parent / config["profile"] if config.get("profile") else None,
@@ -87,6 +116,8 @@ def read_options(path):
         stale=float(config.get("stale_seconds", 3)),
         theme=config.get("theme", legacy),
         colors=palette_options(config),
+        summary_strip=config.get("summary_strip", True),
+        phase_pulse=config.get("phase_pulse", True),
         check_tiles=check.get("enabled", True),
         center=tuple(map(float, chart.get("center", CENTER))),
         zoom=int(chart.get("zoom", 15)),
@@ -94,8 +125,19 @@ def read_options(path):
     )
     if not re.fullmatch(r"[0-9]{1,10}", opts.team) or not 0 < opts.baud <= 4000000:
         raise ValueError("Check team and baud in configuration")
-    if opts.mechanism_ids not in ("numeric", "labels") or opts.theme not in THEMES:
-        raise ValueError("Invalid mechanism_ids or theme")
+    if (
+        opts.mechanism_ids not in ("numeric", "labels", "legacy")
+        or opts.camera_ids not in (None, "numeric", "labels", "legacy")
+        or opts.joystick_ids not in (None, "numeric", "labels")
+        or opts.theme not in THEMES
+    ):
+        raise ValueError("Invalid camera, mechanism or joystick ID format, or theme")
+    if opts.pressure_reference not in ("launch", "sea_level"):
+        raise ValueError("pressure_reference must be launch or sea_level")
+    if legacy_file and not opts.profile:
+        profile = path.parent / "media" / f"team{opts.team}_sim_data.txt"
+        if profile.is_file():
+            opts.profile = profile
     if not (
         2 <= opts.capacity <= 100000
         and 1 <= opts.horizon <= 86400

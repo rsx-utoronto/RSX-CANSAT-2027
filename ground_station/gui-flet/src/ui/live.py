@@ -1,5 +1,7 @@
 """Live, replay and orientation pages share one responsive presentation."""
 
+import time
+
 import flet as ft
 
 from flight.demo import CENTER
@@ -10,7 +12,7 @@ from flight.telemetry import ANGULAR, GYRO, QUAT, VELOCITY, XYZ
 from .common import BOLD, Header, box, button, call, label, row, value_text
 from .mapping import MapPane
 from .orientation import Aircraft, Instruments
-from .plots import Navigation, Plot
+from .plots import Navigation, Plot, chart_data
 from .review import Review
 
 
@@ -28,6 +30,7 @@ class Dashboard:
         zoom=15,
         horizon=50,
         stale=3,
+        analysis=None,
     ):
         self.page, self.source, self.look = page, source, appearance
         self.root = ft.Column(spacing=0, expand=True)
@@ -38,6 +41,10 @@ class Dashboard:
         self.state = source.snapshot()
         self.flight_only = flight_only
         self.player = Review(self, source) if replay else None
+        self.analysis = analysis
+        self.saver = self.player.csv_picker if self.player else ft.FilePicker()
+        if not self.player:
+            page.services.append(self.saver)
         self.focus = "attitude" if flight_only else None
         self.compact_index = 0
         self.geometry = None
@@ -51,6 +58,14 @@ class Dashboard:
     @property
     def data(self):
         return self.state.flight
+
+    @property
+    def vector_time(self):
+        pkt = self.data.latest
+        elapsed = 0
+        if not self.state.replay and self.state.last_rx is not None:
+            elapsed = max(0, time.monotonic() - self.state.last_rx)
+        return (pkt.timeline if pkt else 0) + elapsed
 
     def expand(self, index):
         self.focus = None if self.focus == index else index
@@ -72,12 +87,14 @@ class Dashboard:
         self.refresh(True)
 
     def navigate(self, method, factor=None):
+        index = self.compact_index if self.compact and self.focus is None else self.focus
+        data = chart_data(self.data, index, self.nav.freeze)
         if method == "follow":
             self.nav.reset()
         elif method == "zoom":
-            self.nav.zoom(self.data, factor)
+            self.nav.zoom(data, factor, index)
         elif method == "pan":
-            self.nav.pan(self.data, factor)
+            self.nav.pan(data, factor, index)
         self.paint()
 
     def _instrument(self, index, w, h):
@@ -131,6 +148,7 @@ class Dashboard:
                 (2, "Accel"),
                 (3, "Gyro"),
                 (4, "Angular"),
+                ("horizon", "Horizon"),
                 ("attitude", "Attitude"),
                 ("details", "Details"),
             ]
@@ -200,7 +218,8 @@ class Dashboard:
         name = "Orientation" if self.flight_only else ("Flight replay" if self.player else "Live data")
         self.header = Header(self.page, self.look, name, width, self.rebuild)
         self.instruments = []
-        self.details = self.phases = self.pin = None
+        self.details = self.phases = self.pin = self.active_phase = None
+        self.metrics = []
         self.root.controls = [self.header.control]
         margin = 14 if width >= 1250 else 9
         inner = max(296, width - 2 * margin)
@@ -211,8 +230,13 @@ class Dashboard:
         if not self.flight_only:
             body_h -= 58 + margin
         self.compact = width < 1110 or body_h < 522
+        show_metrics = self.look.summary and not self.flight_only and self.focus is None and body_h >= 392
+        if show_metrics:
+            body_h -= 50 + margin
         body_h = max(320, body_h)
         items = []
+        if show_metrics:
+            items.append(self._summary(inner))
         if not self.flight_only:
             navigation = self._navigation(inner)
             if self.compact:
@@ -234,31 +258,95 @@ class Dashboard:
         if self.player:
             self.root.controls.append(footer)
 
+    def _summary(self, width):
+        p = self.p
+        names = (
+            "GPS altitude",
+            "GPS time",
+            "Command echo",
+            "Altimeter",
+            "Stick  ·  R / P / Y",
+            "Input quality",
+        )
+        cells = []
+        narrow = width < 1060
+        for i, title in enumerate(names):
+            if i:
+                cells.append(ft.VerticalDivider(width=1, color=p.line, leading_indent=6, trailing_indent=6))
+            value = label("—", 16, p.text, BOLD)
+            self.metrics.append(value)
+            content = ft.Column(
+                [label(title, 12, p.quiet), value], spacing=1, alignment=ft.MainAxisAlignment.CENTER
+            )
+            cells.append(
+                ft.Container(
+                    content,
+                    padding=ft.Padding.symmetric(horizontal=14),
+                    width=220 if narrow and i in (2, 4, 5) else 150 if narrow else None,
+                    expand=None if narrow else (4 if i in (2, 4, 5) else 3),
+                )
+            )
+        return box(p, row(cells, gap=0, scroll=ft.ScrollMode.AUTO if narrow else None), width, 50)
+
+    def _readings(self):
+        if not self.metrics:
+            return
+        pkt = self.data.latest
+        state = self.state
+        readings = pkt.fields if pkt else {}
+        quality = [
+            f"{v} {name}"
+            for name, v in (
+                ("partial", self.data.partial),
+                ("late", self.data.delayed),
+                ("rejected", state.rejected),
+            )
+            if v
+        ]
+        values = (
+            value_text(pkt.values["GPS_ALTITUDE"]) + " m" if pkt else "—",
+            readings.get("GPS_TIME") or "—",
+            readings.get("CMD_ECHO") or "—",
+            ("SIM: sea level" if state.pressure_reference == "sea_level" else "SIM: first pressure")
+            if state.connection == "SIM" and state.status.mode == "S"
+            else state.status.calibration,
+            "  /  ".join(f"{a:+.2f}" for a in state.joystick) if state.joystick else "Not connected",
+            " · ".join(quality) or ("Clean" if pkt else "Waiting"),
+        )
+        for control, value in zip(self.metrics, values):
+            control.value = control.tooltip = value
+        self.metrics[-1].color = self.p.amber if quality else self.p.accent
+
     def _phase_labels(self, full):
         pkt = self.data.latest
         flow = CONTAINER_PHASES if pkt and pkt.container else PHASES
         current = self.state.status.phase
         reached = [name for _, name in self.data.changes]
-        i = flow.index(current) if current in flow else -1
-        for k, phase in enumerate(flow):
-            if not full and not max(0, i - 1) <= k <= max(2, i + 1):
-                continue
+        furthest = max((flow.index(name) for name in [*reached, current] if name in flow), default=-1)
+        if full or current not in flow:
+            phases = flow if full else flow[:3]
+        else:
+            previous = next((name for name in reversed(reached) if name != current), None)
+            upcoming = [name for name in flow[furthest + 1 :] if name not in reached]
+            phases = ([previous] if previous else []) + [current] + upcoming[: 1 if previous else 2]
+        for phase in phases:
             active = phase == current
-            skipped = not active and phase not in reached and k < i
-            color = (
-                self.p.danger
+            skipped = not active and phase not in reached and phase in flow and flow.index(phase) < furthest
+            kind, role, color = (
+                ("Current", "current_state", self.p.accent)
+                if active
+                else ("Skipped", "skipped_state", self.p.danger)
                 if skipped
-                else (self.p.accent if active else self.p.text if phase in reached else self.p.quiet)
+                else ("Previous", "previous_state", self.p.text)
+                if phase in reached
+                else ("Upcoming", "next_state", self.p.quiet)
             )
             text = phase.replace("_", " ").title()
-            if full:
-                kind = (
-                    "Current"
-                    if active
-                    else ("Skipped" if skipped else "Previous" if phase in reached else "Upcoming")
-                )
-                text = f"{text} · {kind}"
-            yield label(text, 15, color, BOLD if active else None)
+            color = self.p.role("status", role, color)
+            item = label(f"{text} · {kind}" if full else text, 15, color, BOLD if active else None)
+            if active and not full:
+                self.active_phase = item
+            yield item
 
     def _information(self):
         p, state = self.p, self.state
@@ -286,11 +374,21 @@ class Dashboard:
                 "  /  ".join(f"{a:.2f}" for a in state.joystick) if state.joystick else "Not connected",
             ),
             ("Rejected lines", str(state.rejected)),
+            ("Partial / late rows", f"{self.data.partial} / {self.data.delayed}"),
+            (
+                "Phase history",
+                "  /  ".join(f"{stamp:g}s {phase.replace('_', ' ')}" for stamp, phase in self.data.changes)
+                or "—",
+            ),
             (
                 "Camera 1 / 2",
                 "  /  ".join({None: "Unknown", True: "On", False: "Off"}[v] for v in status.cameras),
             ),
         ]
+        if self.player and self.source.report.first_issue:
+            measurements.insert(
+                0, ("Import notes", self.source.report.summary() + " · " + self.source.report.first_issue)
+            )
         if state.recording_error:
             measurements.insert(0, ("File error", state.recording_error))
         if state.target:
@@ -350,10 +448,11 @@ class Dashboard:
         self.details.controls = items
 
     def paint(self):
+        self._readings()
         if self.pin is not None:
             selected = self.nav.selection
             self.pin.value = (
-                f"#{selected.serial}  ·  {selected.seconds:g} s"
+                f"#{selected.serial}  ·  {selected.timeline:.3f} s"
                 if selected
                 else ("Inspecting" if self.nav.anchor is not None else "")
             )
@@ -385,17 +484,23 @@ class Dashboard:
         if (
             self.nav.selection
             and state.flight.packets
-            and self.nav.selection.seconds < state.flight.packets[0].seconds
+            and self.nav.selection.timeline < state.flight.packets[0].timeline
+            and self.nav.selection not in state.flight.approach
         ):
-            self.nav.reset()
-        geometry = (w, h, self.look.name)
+            self.nav.anchor = self.nav.selection = None
+        geometry = (w, h, self.look.name, self.look.summary)
         if self.geometry != geometry:
             self.geometry = geometry
             self._layout(w, h)
             force = True
         if fresh_target:
             visible = next((item for item in self.instruments if isinstance(item, MapPane)), None)
-            self.map.fit_circle(state.target, visible.w if visible else 400, visible.h if visible else 300)
+            self.map.fit_circle(
+                state.target,
+                visible.w if visible else 400,
+                visible.h if visible else 300,
+                until=self.data.fixes,
+            )
         self.header.show(state, self.threshold)
         if self.player:
             self.player.update()
@@ -412,9 +517,16 @@ class Dashboard:
         if force or key != self.key:
             self.key = key
             self.paint()
-        elif axes_changed:
+        else:
             for item in self.instruments:
-                if isinstance(item, Instruments):
+                if axes_changed and isinstance(item, Instruments):
                     item.render()
-            if self.details:
-                self._information()
+                if isinstance(item, Aircraft) and item.aging():
+                    item.render()
+            if axes_changed:
+                self._readings()
+                if self.details:
+                    self._information()
+        if self.active_phase is not None:
+            pulse = self.look.pulse and not state.stopped and (not self.player or self.source.running)
+            self.active_phase.opacity = 0.60 if pulse and int(time.monotonic() / 0.9) % 2 else 1
