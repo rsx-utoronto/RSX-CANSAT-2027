@@ -2,12 +2,9 @@
 //
 // This file only wires the parts together; each part lives in its own
 // module:
-//   SensorManager     barometer + power monitor -> altitude, Pa, C, V, mA
-//   MissionManager    flight state machine, ARM, simulation mode
-//   ReleaseMechanism  PocketQube release and its sensors (MECH_STATE)
-//   FlightStore       what must survive a reset (F1, F2, F8)
-//   command_parser    "CMD,<team>,<OP>[,<value>]" commands
-//   container_telemetry  CSV telemetry line and its 4 Hz / 1 Hz / off schedule
+//   SensorManager     sensors, release hardware, flight storage and clock
+//   MissionManager    flight state, release status, ARM, simulation mode
+//   telemetry         command parsing, CSV formatting and transmission rate
 //   EspNowLink        radio (firmware_lib)
 //
 // Every loop pass:
@@ -28,23 +25,18 @@
 #include <Arduino.h>
 #include <string.h>
 
-#include "command_parser.hpp"
 #include "config.hpp"
-#include "container_telemetry.hpp"
 #include "espnow_link.hpp"
-#include "flight_store.hpp"
 #include "mission_manager.hpp"
-#include "release_mechanism.hpp"
 #include "sensor_manager.hpp"
+#include "telemetry.hpp"
 
 using namespace FirmwareConfig;
 
 namespace {
 
-SensorManager    g_sensors;
-MissionManager   g_mission;
-ReleaseMechanism g_release;
-FlightStore      g_store;
+SensorManager  g_sensors;
+MissionManager g_mission;
 
 bool g_radio_up          = false;
 bool g_telemetry_enabled = true;   // CX ON/OFF. On from power-up (CTR15).
@@ -52,11 +44,6 @@ char g_cmd_echo[48]      = "";     // CMD_ECHO telemetry field.
 
 uint32_t g_last_tx_ms  = 0;
 bool     g_sent_any    = false;
-
-// Release time, for the 1 Hz switch 5 s after release (CTR16). Unknown after
-// a reset that happened post-release; telemetry then goes straight to 1 Hz.
-bool     g_release_time_known = false;
-uint32_t g_release_ms         = 0;
 
 // --- Radio receive mailbox --------------------------------------------------
 // The ESP-NOW callback runs in the Wi-Fi task (possibly on the other CPU
@@ -97,18 +84,8 @@ bool onPad() {
   return s == IDLE || s == LAUNCH_PAD;
 }
 
-void markReleased(uint32_t now) {
-  g_release.trigger();
-  if (!g_release_time_known) {
-    g_release_time_known = true;
-    g_release_ms = now;
-  }
-}
-
 // Applies one parsed command. Returns false if it was rejected.
 bool applyCommand(const ParsedCommand& cmd, uint32_t now) {
-  FlightRecord& rec = g_store.record();
-
   switch (cmd.op) {
     case CommandOp::CX:
       if (strcmp(cmd.value, "ON") == 0) { g_telemetry_enabled = true; return true; }
@@ -120,7 +97,7 @@ bool applyCommand(const ParsedCommand& cmd, uint32_t now) {
       // "ST,GPS" is rejected.
       uint32_t secs = 0;
       if (!parseTimeOfDay(cmd.value, secs)) return false;
-      g_store.setUtc(now, secs);
+      g_sensors.setUtc(now, secs);
       return true;
     }
 
@@ -147,9 +124,7 @@ bool applyCommand(const ParsedCommand& cmd, uint32_t now) {
     case CommandOp::CAL:
       // Re-zeroing mid-flight would corrupt apogee and release detection.
       if (!onPad()) return false;
-      if (!g_sensors.calibrateGroundLevel(g_mission.simActive())) return false;
-      rec.max_altitude_m = 0.0f;
-      return true;
+      return g_sensors.calibrateGroundLevel(g_mission.simActive());
 
     case CommandOp::ARM:
       if (!g_sensors.isGroundCalibrated()) {
@@ -162,7 +137,7 @@ bool applyCommand(const ParsedCommand& cmd, uint32_t now) {
       // any state. **CHECK:** agree the full MEC value format with the GUI;
       // only "REL..." (release the PQ) is implemented.
       if (strncmp(cmd.value, "REL", 3) == 0) {
-        markReleased(now);
+        g_mission.requestRelease();
         return true;
       }
       return false;
@@ -172,11 +147,8 @@ bool applyCommand(const ParsedCommand& cmd, uint32_t now) {
       // Refused in flight, so a stray RST can't wipe a real flight; allowed
       // on the pad, after landing, or during a simulation run.
       if (!(onPad() || g_mission.isLanded() || g_mission.simActive())) return false;
-      g_store.clear(now);
+      g_sensors.resetFlight(now);
       g_mission.restore(IDLE, false);
-      g_sensors.resetAltitudeFilter();
-      g_release.begin(0);
-      g_release_time_known = false;
       g_sent_any = false;
       return true;
 
@@ -197,10 +169,10 @@ void handleCommand(const char* text, size_t len, uint32_t now) {
 
   const bool ok = applyCommand(cmd, now);
   // Counted after applying, so RST (which zeroes the count) counts itself.
-  g_store.record().command_count++;
+  g_sensors.countCommand();
   buildCommandEcho(cmd, g_cmd_echo, sizeof(g_cmd_echo));
   Serial.printf("# CMD %s %s\n", g_cmd_echo, ok ? "OK" : "REJECTED");
-  g_store.saveNow(now);
+  g_sensors.saveFlight(now, g_mission, /*force=*/true);
 }
 
 void pollRadio(uint32_t now) {
@@ -213,7 +185,7 @@ void pollRadio(uint32_t now) {
     g_rx_pending = false;
   }
   portEXIT_CRITICAL(&g_rx_mux);
-  if (len > 0) handleCommand(reinterpret_cast<const char*>(lg), len, now);
+  if (len > 0) handleCommand(reinterpret_cast<const char*>(local), len, now);
 }
 
 void pollSerial(uint32_t now) {
@@ -233,29 +205,23 @@ void pollSerial(uint32_t now) {
 }
 
 void sendTelemetryIfDue(uint32_t now) {
-  const bool released = g_release.activated();
-  const uint32_t since_release = g_release_time_known ? now - g_release_ms : UINT32_MAX;
-  const uint32_t period =
-      telemetryPeriodMs(released, since_release, g_mission.isLanded(), g_telemetry_enabled);
+  const uint32_t period = telemetryPeriodMs(g_mission.pqReleased(), g_mission.msSinceRelease(now),
+                                            g_mission.isLanded(), g_telemetry_enabled);
   if (period == 0) return;
   if (g_sent_any && now - g_last_tx_ms < period) return;
 
-  FlightRecord& rec = g_store.record();
-  // F1: the count includes this packet, and is saved by FlightStore.
-  rec.packet_count++;
-
   TelemetryFrame f;
   f.team_id         = kTeamId;
-  f.mission_time_ms = g_store.missionTimeMs(now);
-  f.packet_count    = rec.packet_count;
-  f.command_count   = rec.command_count;
+  f.mission_time_ms = g_sensors.missionTimeMs(now);
+  f.packet_count    = g_sensors.nextPacketCount();
+  f.command_count   = g_sensors.flightRecord().command_count;
   f.mode            = g_mission.getOpMode();
   f.altitude_m      = g_sensors.get_altitudeM();
   f.pressure_pa     = g_sensors.get_pressurePa();   // Simulated value while in simulation mode.
   f.temperature_c   = g_sensors.get_temperatureC();
   f.battery_v       = g_sensors.get_batteryV();
   f.battery_ma      = g_sensors.get_batteryMa();
-  f.mech_state      = g_release.mechState();
+  f.mech_state      = g_mission.mechState();
   f.state           = g_mission.getFlState();
   f.cmd_echo        = g_cmd_echo;
 
@@ -278,13 +244,11 @@ void setup() {
   const uint32_t now = millis();
 
   // Restore the mission first, so everything below starts from it.
-  const bool resumed = g_store.begin(now);
-  const FlightRecord& rec = g_store.record();
-  g_mission.restore(rec.state, rec.landed);
+  const bool resumed = g_sensors.loadFlightRecord(now);
+  const FlightRecord& rec = g_sensors.flightRecord();
+  g_mission.restore(rec.state, rec.landed, rec.mech_state);
 
   const bool sensors_ok = g_sensors.begin();
-  g_sensors.restoreMaxAltitude(rec.max_altitude_m);
-  g_release.begin(rec.mech_state);
 
   // Register the receive handler before starting the radio, so a packet
   // arriving during start-up has somewhere to go.
@@ -294,7 +258,7 @@ void setup() {
   Serial.printf("# %s mission record: state=%s packets=%lu mission_time_ms=%lu\n",
                 resumed ? "resumed" : "new", flight_state_to_string(rec.state),
                 static_cast<unsigned long>(rec.packet_count),
-                static_cast<unsigned long>(g_store.missionTimeMs(now)));
+                static_cast<unsigned long>(g_sensors.missionTimeMs(now)));
   Serial.printf("# sensors: baro=%s power=%s ground_cal=%s\n",
                 g_sensors.get_baroHealth() ? "ok" : "FAIL",
                 g_sensors.get_powerHealth() ? "ok" : "FAIL",
@@ -324,26 +288,21 @@ void loop() {
       g_sensors.get_altitudeM(), max_alt_m, g_sensors.get_verticalSpeedMps(),
       g_sensors.get_sampleTimeMs());
   if (after != before) {
-    if (after == PQ_RELEASE) markReleased(now);  // C3
     Serial.printf("# STATE %s -> %s (alt %.1f m, max %.1f m)\n", flight_state_to_string(before),
                   flight_state_to_string(after), static_cast<double>(g_sensors.get_altitudeM()),
                   static_cast<double>(max_alt_m));
   }
   if (g_mission.isLanded() && !landed_before) Serial.println("# LANDED: telemetry stopped");
-  g_release.update();
+
+  const bool activating = g_mission.takeReleaseRequest();
+  if (activating) g_sensors.activateRelease();
+  // Bench fallback until the rail switch (CTR12) is fitted.
+  if (g_sensors.isPqCleared() || (activating && kPqClearedSensorPin < 0)) {
+    g_mission.confirmPqClearance(now);
+  }
 
   // 4. Persist.
-  FlightRecord& rec = g_store.record();
-  const uint8_t mech_before = rec.mech_state;
-  rec.state = after;
-  rec.landed = g_mission.isLanded();
-  rec.mech_state = g_release.mechState();
-  if (max_alt_m > rec.max_altitude_m) rec.max_altitude_m = max_alt_m;
-  if (after != before || rec.landed != landed_before || rec.mech_state != mech_before) {
-    g_store.saveNow(now);
-  } else {
-    g_store.saveIfDue(now);
-  }
+  g_sensors.saveFlight(now, g_mission);
 
   // 5. Telemetry.
   sendTelemetryIfDue(now);

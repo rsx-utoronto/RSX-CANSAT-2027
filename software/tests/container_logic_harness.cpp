@@ -1,7 +1,6 @@
 // Host-side tests for the container's pure-logic modules:
 //   MissionManager      (software/firmware/container/src/mission_manager.cpp)
-//   container_telemetry (software/firmware/container/src/container_telemetry.cpp)
-//   command_parser      (software/firmware/container/src/command_parser.cpp)
+//   telemetry           (software/firmware/container/src/telemetry.cpp)
 //
 // Compiled and run on a PC by test_container_logic.py; no Arduino or board
 // needed. Usage:
@@ -19,10 +18,9 @@
 #include <map>
 #include <string>
 
-#include "command_parser.hpp"
 #include "config.hpp"
-#include "container_telemetry.hpp"
 #include "mission_manager.hpp"
+#include "telemetry.hpp"
 
 namespace {
 
@@ -113,6 +111,8 @@ void mission_full_flight_profile() {
   }
   EXPECT(saw_apogee);
   EXPECT(s.mission.getFlState() == PQ_RELEASE);
+  EXPECT(s.mission.takeReleaseRequest());
+  EXPECT(!s.mission.takeReleaseRequest());
 
   const float peak = s.r.max_altitude_m;
   // 0.9 is written out from the guide (C3) rather than read from config.hpp,
@@ -131,6 +131,44 @@ void mission_full_flight_profile() {
   EXPECT(!s.mission.isLanded());
   for (int i = 0; i < 20; ++i) s.step(0.0f);  // +2 s
   EXPECT(s.mission.isLanded());
+}
+
+void mission_release_feedback_and_recovery() {
+  MissionManager m;
+  m.confirmPqClearance(100);  // An open rail before activation is not a release.
+  EXPECT(m.mechState() == 0);
+
+  m.requestRelease();  // Manual MEC
+  EXPECT(m.takeReleaseRequest());
+  EXPECT(m.mechState() == 0x01);
+  EXPECT(!m.pqReleased());
+  EXPECT(telemetryPeriodMs(m.pqReleased(), m.msSinceRelease(6000), false, true) == 250);
+
+  m.confirmPqClearance(7000);
+  EXPECT(m.mechState() == 0x03);
+  m.requestRelease();  // Retries and switch bounce must preserve the first timestamp.
+  EXPECT(m.takeReleaseRequest());
+  m.confirmPqClearance(8000);
+  EXPECT(telemetryPeriodMs(m.pqReleased(), m.msSinceRelease(11999), false, true) == 250);
+  EXPECT(telemetryPeriodMs(m.pqReleased(), m.msSinceRelease(12000), false, true) == 1000);
+
+  m.restore(PQ_RELEASE, false, 0x03);
+  EXPECT(m.takeReleaseRequest());
+  EXPECT(!m.takeReleaseRequest());
+  m.confirmPqClearance(10);
+  EXPECT(m.pqReleased());
+  EXPECT(m.msSinceRelease(10) == UINT32_MAX);
+
+  m.restore(PQ_RELEASE, false, 0x01);
+  EXPECT(m.takeReleaseRequest());
+  EXPECT(!m.pqReleased());
+  m.confirmPqClearance(UINT32_MAX - 10);
+  EXPECT(m.msSinceRelease(9) == 20);
+
+  m.requestRelease();
+  m.restore(IDLE, false);  // RST cancels a queued release.
+  EXPECT(!m.takeReleaseRequest());
+  EXPECT(m.mechState() == 0);
 }
 
 void mission_single_spike_does_not_launch() {
@@ -387,6 +425,7 @@ const std::map<std::string, std::function<void()>>& cases() {
       {"mission_starts_idle_and_ignores_flight", mission_starts_idle_and_ignores_flight},
       {"mission_arm_only_from_idle", mission_arm_only_from_idle},
       {"mission_full_flight_profile", mission_full_flight_profile},
+      {"mission_release_feedback_and_recovery", mission_release_feedback_and_recovery},
       {"mission_single_spike_does_not_launch", mission_single_spike_does_not_launch},
       {"mission_same_sample_counted_once", mission_same_sample_counted_once},
       {"mission_release_after_restore", mission_release_after_restore},

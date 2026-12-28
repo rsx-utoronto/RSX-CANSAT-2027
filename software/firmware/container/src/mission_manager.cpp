@@ -40,14 +40,36 @@ SimCommandResult MissionManager::simCommand(const char* arg) {
     return SimCommandResult::Rejected;
 }
 
-void MissionManager::restore(FlightState state, bool was_landed) {
+void MissionManager::restore(FlightState state, bool was_landed, uint8_t saved_mech_state) {
     setFlState(state);
     landed = was_landed;
+    mech_state = saved_mech_state;
+    release_pending = (mech_state & kActivated) != 0;  // Re-assert the output after reboot.
+    release_time_known = false;
     sim_status = SIM_OFF;
     op_mode = OPMODE_FLIGHT;
 }
 
+bool MissionManager::takeReleaseRequest() {
+    if (!release_pending) return false;
+    release_pending = false;
+    mech_state |= kActivated;
+    return true;
+}
 
+void MissionManager::confirmPqClearance(uint32_t now_ms) {
+    // Latch the first clearance. Switch bounce and MEC retries must never
+    // restart the five-second telemetry countdown (CTR16).
+    if ((mech_state & kActivated) == 0 || pqReleased()) return;
+    mech_state |= kCleared;
+    release_ms = now_ms;
+    release_time_known = true;
+}
+
+uint32_t MissionManager::msSinceRelease(uint32_t now_ms) const {
+    // A saved clearance has no timestamp from the current boot.
+    return release_time_known ? now_ms - release_ms : UINT32_MAX;
+}
 
 FlightState MissionManager::updateState(float altitude_m, float max_altitude_m,
                                          float vertical_speed_mps, uint32_t sample_time_ms) {
@@ -111,6 +133,7 @@ FlightState MissionManager::updateState(float altitude_m, float max_altitude_m,
     }
     if (++confirm_count >= kStateConfirmSamples) {
         setFlState(next);
+        if (next == PQ_RELEASE) requestRelease();
     }
     return fl_state;
 }

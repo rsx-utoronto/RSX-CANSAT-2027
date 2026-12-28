@@ -1,8 +1,7 @@
 """Host-only tests for the container's mission logic, telemetry format and
 command parser. Never opens a port or flashes a board.
 
-Compiles the real container sources (mission_manager.cpp,
-container_telemetry.cpp, command_parser.cpp) together with
+Compiles the real container sources (mission_manager.cpp and telemetry.cpp) with
 container_logic_harness.cpp using a C++17 compiler (``c++``, or the ``CXX``
 environment variable), then runs each harness case as a subtest.
 
@@ -22,8 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTAINER = ROOT / "software/firmware/container"
 SOURCES = [
     CONTAINER / "src/mission_manager.cpp",
-    CONTAINER / "src/container_telemetry.cpp",
-    CONTAINER / "src/command_parser.cpp",
+    CONTAINER / "src/telemetry.cpp",
     Path(__file__).resolve().parent / "container_logic_harness.cpp",
 ]
 

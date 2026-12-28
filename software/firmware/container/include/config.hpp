@@ -77,7 +77,7 @@ constexpr float kShuntOhms = 0.1f;
 // ---------------------------------------------------------------------------
 // **CHECK:** the release actuator and both sensors are not designed yet.
 // -1 means "not fitted": the firmware still tracks the mechanism state but
-// drives and reads no pins. See release_mechanism.hpp.
+// drives and reads no pins. See SensorManager::activateRelease().
 constexpr int kReleaseDeployedSensorPin = -1;  // CTR11: mechanism fully deployed.
 constexpr int kPqClearedSensorPin       = -1;  // CTR12: PQ cleared the rail.
 

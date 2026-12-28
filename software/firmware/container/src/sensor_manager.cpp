@@ -10,8 +10,21 @@ using namespace FirmwareConfig;
 namespace {
 
 // NVS location of the saved launch-pad reference pressure.
-constexpr const char* kNvsNamespace = "sensors";
+constexpr const char* kSensorNamespace = "sensors";
 constexpr const char* kNvsGroundKey = "ground_pa";
+
+constexpr const char* kFlightNamespace = "flight";
+constexpr const char* kFlightKey       = "record";
+
+// Stored next to the record. Bump it whenever FlightRecord changes layout,
+// so an old blob from a previous firmware is discarded instead of being
+// misread.
+constexpr uint8_t kRecordVersion = 1;
+
+struct StoredBlob {
+  uint8_t      version;
+  FlightRecord record;
+};
 
 // Plausible pressure range in Pa, from about 9 km altitude up to a very high
 // sea-level pressure. Anything outside this is a bad reading or a bad SIMP
@@ -28,6 +41,10 @@ bool isValidPressure(float pa) {
 }  // namespace
 
 bool SensorManager::begin() {
+  // **CHECK:** both release switches are assumed to close to ground.
+  if (kReleaseDeployedSensorPin >= 0) pinMode(kReleaseDeployedSensorPin, INPUT_PULLUP);
+  if (kPqClearedSensorPin >= 0) pinMode(kPqClearedSensorPin, INPUT_PULLUP);
+
   Wire.begin(kI2cSdaPin, kI2cSclPin, kI2cClockHz);
 
   // Each sensor is tried on its own, so one failure doesn't stop the other.
@@ -37,10 +54,8 @@ bool SensorManager::begin() {
 
   // Restore the launch-pad reference from an earlier boot, if one was saved.
   // Without this, a reset mid-flight would measure altitude from sea level.
-  // Max altitude is restored separately by main.cpp from the flight record
-  // (see restoreMaxAltitude()); the smoothing filter itself starts empty.
   Preferences prefs;
-  if (prefs.begin(kNvsNamespace, /*readOnly=*/true)) {
+  if (prefs.begin(kSensorNamespace, /*readOnly=*/true)) {
     const float saved = prefs.getFloat(kNvsGroundKey, NAN);
     prefs.end();
     if (isValidPressure(saved)) {
@@ -93,6 +108,19 @@ void SensorManager::update(uint32_t now_ms, bool sim_on) {
   pushAltitude(pressureToAltitude(pa), now_ms);
 }
 
+void SensorManager::activateRelease() {
+  // **CHECK:** actuator pending mechanical design. Account for MEC retries
+  // and reset recovery. A heat-based actuator needs a bounded on-time.
+}
+
+bool SensorManager::isMechanismDeployed() const {
+  return kReleaseDeployedSensorPin >= 0 && digitalRead(kReleaseDeployedSensorPin) == LOW;
+}
+
+bool SensorManager::isPqCleared() const {
+  return kPqClearedSensorPin >= 0 && digitalRead(kPqClearedSensorPin) == LOW;
+}
+
 bool SensorManager::calibrateGroundLevel(bool sim_on) {
   // Calibrate from the newest unfiltered pressure. The filtered altitude is
   // relative to the old reference, so it can't be used here.
@@ -126,12 +154,8 @@ void SensorManager::resetAltitudeFilter() {
   alt_count_ = 0;
   have_prev_alt_ = false;
   altitude_m_ = 0.0f;
-  max_altitude_m_ = 0.0f;
+  flight_.max_altitude_m = 0.0f;
   vertical_speed_mps_ = 0.0f;
-}
-
-void SensorManager::restoreMaxAltitude(float max_altitude_m) {
-  if (max_altitude_m > max_altitude_m_) max_altitude_m_ = max_altitude_m;
 }
 
 float SensorManager::pressureToAltitude(float pa) const {
@@ -156,7 +180,7 @@ void SensorManager::pushAltitude(float raw_alt_m, uint32_t now_ms) {
   const float alt = alt_sum_ / alt_count_;
   altitude_m_ = alt;
   sample_time_ms_ = now_ms;
-  if (alt > max_altitude_m_) max_altitude_m_ = alt;
+  if (alt > flight_.max_altitude_m) flight_.max_altitude_m = alt;
 
   // Vertical speed: change in filtered altitude over time, then smoothed
   // with an exponential moving average, because differentiating amplifies
@@ -177,8 +201,71 @@ void SensorManager::saveGroundReference() {
   // Writes only on CAL, a few times per mission, so flash wear is not a
   // concern.
   Preferences prefs;
-  if (prefs.begin(kNvsNamespace, /*readOnly=*/false)) {
+  if (prefs.begin(kSensorNamespace, /*readOnly=*/false)) {
     prefs.putFloat(kNvsGroundKey, ground_pa_);
     prefs.end();
   }
+}
+
+void SensorManager::resetFlight(uint32_t now_ms) {
+  flight_ = FlightRecord{};
+  base_ms_ = 0;
+  epoch_ms_ = now_ms;
+  last_save_ms_ = now_ms;
+  resetAltitudeFilter();
+}
+
+bool SensorManager::loadFlightRecord(uint32_t now_ms) {
+  resetFlight(now_ms);
+  Preferences prefs;
+  if (!prefs.begin(kFlightNamespace, /*readOnly=*/true)) return false;
+  StoredBlob blob{};
+  const size_t got = prefs.getBytes(kFlightKey, &blob, sizeof(blob));
+  prefs.end();
+  if (got != sizeof(blob) || blob.version != kRecordVersion) return false;
+
+  flight_ = blob.record;
+  // Continue mission time from the last save; time between that save and
+  // the reset is lost until a persistent clock is fitted.
+  base_ms_ = flight_.mission_time_ms;
+  // Packets sent after the last save aren't on record, so skip ahead
+  // rather than risk sending a packet number twice.
+  flight_.packet_count += kPacketCountResetMargin;
+  return true;
+}
+
+uint32_t SensorManager::missionTimeMs(uint32_t now_ms) const {
+  return base_ms_ + (now_ms - epoch_ms_);
+}
+
+bool SensorManager::utcSecondsOfDay(uint32_t now_ms, uint32_t& out) const {
+  if (!flight_.utc_set) return false;
+  const uint32_t elapsed_s = (missionTimeMs(now_ms) - flight_.mission_ms_at_utc_set) / 1000u;
+  out = (flight_.utc_seconds_at_set + elapsed_s) % 86400u;
+  return true;
+}
+
+void SensorManager::setUtc(uint32_t now_ms, uint32_t seconds_of_day) {
+  flight_.utc_set = true;
+  flight_.utc_seconds_at_set = seconds_of_day;
+  flight_.mission_ms_at_utc_set = missionTimeMs(now_ms);
+}
+
+void SensorManager::saveFlight(uint32_t now_ms, const MissionManager& mission, bool force) {
+  const bool changed = flight_.state != mission.getFlState() ||
+                       flight_.landed != mission.isLanded() ||
+                       flight_.mech_state != mission.mechState();
+  if (!force && !changed && now_ms - last_save_ms_ < kPersistPeriodMs) return;
+
+  flight_.state = mission.getFlState();
+  flight_.landed = mission.isLanded();
+  flight_.mech_state = mission.mechState();
+  flight_.mission_time_ms = missionTimeMs(now_ms);
+  const StoredBlob blob{kRecordVersion, flight_};
+  Preferences prefs;
+  if (prefs.begin(kFlightNamespace, /*readOnly=*/false)) {
+    prefs.putBytes(kFlightKey, &blob, sizeof(blob));
+    prefs.end();
+  }
+  last_save_ms_ = now_ms;
 }

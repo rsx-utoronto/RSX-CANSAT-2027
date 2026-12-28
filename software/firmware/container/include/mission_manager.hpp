@@ -72,6 +72,14 @@ private:
     // list has no "landed" state.
     bool landed = false;
 
+    // MECH_STATE has the same bit layout in telemetry and the saved record.
+    static constexpr uint8_t kActivated = 0x01;
+    static constexpr uint8_t kCleared = 0x02;
+    uint8_t mech_state = 0;
+    bool release_pending = false;
+    bool release_time_known = false;
+    uint32_t release_ms = 0;
+
     // Number of consecutive samples the next transition's condition has
     // held. A transition fires once this reaches kStateConfirmSamples.
     uint8_t confirm_count = 0;
@@ -111,7 +119,15 @@ public:
 
     // Restores state saved before a processor reset (F8). Simulation mode is
     // deliberately NOT restored: a reset always comes back in flight mode.
-    void restore(FlightState state, bool was_landed);
+    void restore(FlightState state, bool was_landed, uint8_t saved_mech_state = 0);
+
+    // Manual MEC and the automatic C3 transition share one actuator path.
+    void requestRelease() { release_pending = true; }
+    bool takeReleaseRequest();
+    void confirmPqClearance(uint32_t now_ms);
+    uint8_t mechState() const { return mech_state; }
+    bool pqReleased() const { return (mech_state & kCleared) != 0; }
+    uint32_t msSinceRelease(uint32_t now_ms) const;
 
     // Moves the flight state forward from the latest sensor readings. Call
     // once per loop after SensorManager::update(). Returns the new state.

@@ -3,8 +3,8 @@
 // Fake ESP32 Preferences (NVS flash) for PC tests.
 //
 // Values live in one in-memory map shared by every Preferences object, so
-// they survive a simulated reboot: destroy the FlightStore / SensorManager,
-// make a new one, call begin() again, and it reads what was "saved".
+// they survive a simulated reboot. A fresh SensorManager restores the
+// flight record with loadFlightRecord() and calibration with begin().
 // fakeFlashWipe() is the equivalent of erasing the flash.
 
 #include <stddef.h>

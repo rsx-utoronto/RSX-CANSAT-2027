@@ -18,7 +18,7 @@ python -m unittest discover -s software/tests -p 'test_*.py' -v
 - `test_boot_skeleton.py` checks the PlatformIO setup and the boot-only
   PQ and ground-station skeletons.
 - `test_container_logic.py` compiles the container's pure-logic sources
-  (`mission_manager.cpp`, `container_telemetry.cpp`, `command_parser.cpp`)
+  (`mission_manager.cpp` and `telemetry.cpp`)
   together with `container_logic_harness.cpp` and runs each case. It covers:
   - a full synthetic flight: arm, launch, apogee, release at 90 % of peak
     (C3), landing;

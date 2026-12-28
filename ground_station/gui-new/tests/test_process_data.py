@@ -218,7 +218,7 @@ class DataProcessorResponseTests(unittest.TestCase):
 
 
 class ContainerTelemetryTests(unittest.TestCase):
-    # Same example line as container_telemetry.hpp in the container firmware.
+    # Same example line as telemetry.hpp in the container firmware.
     LINE = "1000C,12.345,42,3,F,123.4,101325,23.5,7.42,123,03,ASCENT,CAL"
 
     def make_processor(self, out_dir):

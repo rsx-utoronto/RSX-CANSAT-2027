@@ -3,15 +3,13 @@
 // PQ telemetry: what the PocketQube sends over the radio, and how often.
 //
 // TODO: not written yet. Build it the same way as the container's
-// container_telemetry module: a frame struct (below), a formatTelemetry()
+// telemetry module: a frame struct (below), a formatTelemetry()
 // that writes one ASCII CSV line into a caller's buffer with snprintf (no
 // heap), and a rate function (4 Hz). Plain C++ with no Arduino.h, so the
 // host tests can check it.
 //
 // Wire format: ASCII CSV, one line per ESP-NOW packet, no terminator, never
-// a binary struct. The rules and the reasons are in the container's
-// software/firmware/container/include/container_telemetry.hpp and apply to
-// the PQ unchanged.
+// a binary struct. See software/firmware/container/include/telemetry.hpp.
 //
 // **CHECK:** the team still has to confirm CSV for the PQ (the container
 // decision of 2026-11-21 implies it). The PQ line is longer than the
